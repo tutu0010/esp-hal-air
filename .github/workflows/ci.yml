@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  xtensa-esp32:
+    name: ESP32 (xtensa-esp32-none-elf)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Xtensa Rust toolchain via espup
+        uses: esp-rs/espup-action@v1
+        with:
+          targets: esp32
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-esp32-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+
+      - name: Clippy (default features, lib + examples)
+        run: |
+          source ~/export-esp.sh
+          cargo clippy --lib --examples -- -D warnings
+
+      - name: Clippy (all features, lib + examples)
+        run: |
+          source ~/export-esp.sh
+          cargo clippy --all-features --lib --examples -- -D warnings
+
+      - name: Rustdoc (--all-features, -D warnings)
+        run: |
+          source ~/export-esp.sh
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+
+      - name: Feature combination checks
+        run: |
+          source ~/export-esp.sh
+          cargo clippy --lib --no-default-features --features esp32 -- -D warnings
+          cargo clippy --lib --no-default-features --features esp32,allocator -- -D warnings
+          cargo clippy --lib --no-default-features --features esp32,wifi,allocator,quarantined-radio-heap -- -D warnings
+          cargo clippy --lib --no-default-features --features esp32,ble,allocator,quarantined-radio-heap -- -D warnings
+          cargo clippy --lib --no-default-features --features esp32,wifi,ble,allocator,quarantined-radio-heap -- -D warnings
+          cargo clippy --lib --no-default-features --features esp32,wifi,ble,http,mqtt,dhcp-server,http-server,storage,allocator,system-radio-heap -- -D warnings
+
+      - name: Build release examples (all features)
+        run: |
+          source ~/export-esp.sh
+          cargo build --release --examples --all-features
+
+      - name: Verify package manifest
+        run: |
+          source ~/export-esp.sh
+          cargo package --list

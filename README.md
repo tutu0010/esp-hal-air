@@ -75,7 +75,6 @@ While Espressif's `esp-hal`, `esp-rtos`, `esp-radio`, `embassy-net`, and `troubl
 * `quarantined-radio-heap` *(default)*: Enable Zone B quarantined radio heap with $O(1)$ reset.
 * `system-radio-heap`: Optional fallback routing `esp-radio` through `esp-alloc/compat` instead of Zone B.
 * `storage`: Optional flash credential persistence (`esp-storage` + `sequential-storage`).
-* `coex`: Optional simultaneous Wi-Fi + BLE coexistence (off by default to preserve SRAM).
 
 Compile-time socket capacity for `RadioOverlay::wifi` is tunable via `ESP_HAL_AIR_WIFI_SOCKETS` (default: `8`, minimum: `2`).
 

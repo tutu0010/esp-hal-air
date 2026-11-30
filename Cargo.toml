@@ -5,8 +5,11 @@ edition      = "2024"
 rust-version = "1.93"
 license      = "MIT OR Apache-2.0"
 description  = "Batteries-included, Arduino-simple async Wi-Fi, networking, and BLE library for ESP32 in no_std Rust (built on esp-hal)"
+readme       = "README.md"
+repository   = "https://github.com/austintj/esp-hal-air"
 keywords     = ["esp32", "no-std", "wifi", "ble", "embassy"]
 categories   = ["embedded", "no-std", "network-programming"]
+exclude      = [".cargo/"]
 
 [features]
 default = ["esp32", "wifi", "ble", "http", "mqtt", "http-server", "dhcp-server", "allocator", "quarantined-radio-heap"]
@@ -64,9 +67,6 @@ storage = [
   "dep:embedded-storage",
   "dep:embedded-storage-async",
 ]
-
-# Optional simultaneous Wi-Fi + BLE coexistence (off by default to save SRAM)
-coex = ["esp-radio/coex"]
 
 [dependencies]
 esp-hal                = { version = "~1.1.0", features = ["unstable"] }
