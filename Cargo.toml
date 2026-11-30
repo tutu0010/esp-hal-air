@@ -1,0 +1,200 @@
+[package]
+name         = "esp-hal-air"
+version      = "0.1.0"
+edition      = "2024"
+rust-version = "1.93"
+license      = "MIT OR Apache-2.0"
+description  = "Batteries-included, Arduino-simple async Wi-Fi, networking, and BLE library for ESP32 in no_std Rust (built on esp-hal)"
+keywords     = ["esp32", "no-std", "wifi", "ble", "embassy"]
+categories   = ["embedded", "no-std", "network-programming"]
+
+[features]
+default = ["esp32", "wifi", "ble", "http", "mqtt", "http-server", "dhcp-server", "allocator", "quarantined-radio-heap"]
+
+# Target chips (ESP32 Original first; structured for future chips)
+esp32 = [
+  "esp-hal/esp32",
+  "esp-rtos/esp32",
+  "esp-radio/esp32",
+  "esp-phy/esp32",
+  "esp-alloc/esp32",
+  "esp-bootloader-esp-idf/esp32",
+  "esp-storage?/esp32",
+]
+
+# Radio modules
+wifi = [
+  "esp-radio/wifi",
+  "dep:embassy-net",
+  "dep:smoltcp",
+  "dep:embedded-io",
+  "dep:embedded-io-async",
+]
+ble = [
+  "esp-radio/ble",
+  "dep:trouble-host",
+  "dep:bt-hci",
+]
+
+# Plain-TCP HTTP & MQTT protocol clients (non-TLS v1 boundary enforced via Error::TlsNotSupported)
+http        = ["wifi", "dep:reqwless", "dep:embedded-nal-async"]
+mqtt        = ["wifi", "dep:rust-mqtt"]
+# SoftAP DHCPv4 server (`edge-dhcp`) and plain-TCP async HTTP server (`picoserve`)
+dhcp-server = ["wifi", "dep:edge-dhcp", "dep:edge-nal"]
+http-server = ["wifi", "dep:picoserve"]
+
+# Memory & allocator configuration
+# Enables `esp-alloc` as the global Rust allocator (Zone A user heap).
+allocator = ["esp-alloc/global-allocator"]
+
+# Enables Zone B quarantined radio heap + C allocator hooks (`malloc`/`free`/...) for `esp-radio`
+# with O(1) reset between mode switches. Disable only if providing `esp-alloc/compat` externally
+# or using `system-radio-heap`.
+quarantined-radio-heap = []
+
+# Optional fallback: routes `esp-radio` allocations through the shared global `esp-alloc` compat heap
+# instead of the Zone B quarantined heap (overrides `quarantined-radio-heap` when enabled).
+system-radio-heap = ["esp-alloc/compat", "esp-radio/esp-alloc"]
+
+# Optional non-volatile credential persistence (`esp-storage` + `sequential-storage`)
+storage = [
+  "dep:esp-storage",
+  "dep:sequential-storage",
+  "dep:embassy-embedded-hal",
+  "dep:embedded-storage",
+  "dep:embedded-storage-async",
+]
+
+# Optional simultaneous Wi-Fi + BLE coexistence (off by default to save SRAM)
+coex = ["esp-radio/coex"]
+
+[dependencies]
+esp-hal                = { version = "~1.1.0", features = ["unstable"] }
+esp-rtos               = { version = "0.3.0", features = ["embassy", "esp-alloc", "esp-radio"] }
+esp-bootloader-esp-idf = { version = "0.5.0" }
+esp-alloc              = { version = "0.10.0", default-features = false }
+esp-radio              = { version = "0.18.0", default-features = false, features = ["unstable"] }
+esp-phy                = { version = "0.2.0", default-features = false }
+esp-sync               = "0.2.1"
+
+embassy-executor = { version = "0.10.0", features = [] }
+embassy-futures  = "0.1.2"
+embassy-sync     = "0.8.0"
+embassy-time     = "0.5.0"
+critical-section = "1.2.0"
+heapless         = "0.9"
+log              = "0.4"
+static_cell      = "2.1.1"
+
+# Wi-Fi & IP networking stack (enabled via `wifi` feature)
+embassy-net = { version = "0.9.1", optional = true, features = [
+  "dhcpv4",
+  "medium-ethernet",
+  "tcp",
+  "udp",
+  "dns",
+] }
+smoltcp = { version = "0.13.0", optional = true, default-features = false, features = [
+  "medium-ethernet",
+  "multicast",
+  "proto-dhcpv4",
+  "proto-dns",
+  "proto-ipv4",
+  "socket-dns",
+  "socket-icmp",
+  "socket-raw",
+  "socket-tcp",
+  "socket-udp",
+] }
+embedded-io       = { version = "0.7.1", optional = true }
+embedded-io-async = { version = "0.7.0", optional = true }
+
+# BLE stack (enabled via `ble` feature)
+bt-hci       = { version = "0.8.0", optional = true }
+trouble-host = { version = "0.6.0", optional = true, features = ["gatt", "scan"] }
+
+# Optional flash credential persistence (enabled via `storage` feature)
+esp-storage            = { version = "0.9.0", optional = true }
+sequential-storage     = { version = "8.0.2", optional = true }
+embassy-embedded-hal   = { version = "0.6.0", optional = true }
+embedded-storage       = { version = "0.3.1", optional = true }
+embedded-storage-async = { version = "0.4.1", optional = true }
+
+# Plain-TCP HTTP & MQTT protocol clients (enabled via `http` / `mqtt` features)
+embedded-nal-async = { version = "0.9.0", optional = true }
+reqwless = { version = "0.14.0", optional = true, default-features = false, features = [
+  "log",
+] }
+rust-mqtt = { version = "0.6.0", optional = true, default-features = false, features = [
+  "v5",
+  "alloc",
+  "log",
+] }
+
+# SoftAP DHCPv4 server & plain-TCP async HTTP server (enabled via `dhcp-server` / `http-server` features)
+edge-dhcp = { version = "0.8.1", optional = true, default-features = false, features = ["io", "log"] }
+edge-nal  = { version = "0.7.0", optional = true }
+picoserve = { version = "0.21.0", optional = true, default-features = false, features = ["embassy", "alloc", "log", "json"] }
+
+[dev-dependencies]
+esp-backtrace = { version = "0.19.0", features = ["esp32", "panic-handler", "println"] }
+esp-println   = { version = "0.17.0", features = ["esp32", "log-04"] }
+
+[profile.dev]
+# The default debug profile is too slow and too big for resource-constrained devices.
+opt-level = "s"
+
+[profile.dev.package.esp-radio]
+# `esp-radio` requires high optimization even in dev builds for reliable Wi-Fi/BLE timing.
+opt-level = 3
+
+[profile.release]
+codegen-units = 1
+debug         = 2
+lto           = "fat"
+opt-level     = "s"
+
+[[example]]
+name              = "basic"
+path              = "examples/basic.rs"
+required-features = ["wifi", "ble", "allocator"]
+
+[[example]]
+name              = "wifi_net"
+path              = "examples/wifi_net.rs"
+required-features = ["wifi", "allocator"]
+
+[[example]]
+name              = "http_client"
+path              = "examples/http_client.rs"
+required-features = ["http", "allocator"]
+
+[[example]]
+name              = "mqtt_client"
+path              = "examples/mqtt_client.rs"
+required-features = ["mqtt", "allocator"]
+
+[[example]]
+name              = "softap_http"
+path              = "examples/softap_http.rs"
+required-features = ["wifi", "dhcp-server", "http-server", "allocator"]
+
+[[example]]
+name              = "provisioning_portal"
+path              = "examples/provisioning_portal.rs"
+required-features = ["wifi", "dhcp-server", "http-server", "storage", "allocator"]
+
+[[example]]
+name              = "ble_to_wifi"
+path              = "examples/ble_to_wifi.rs"
+required-features = ["wifi", "ble", "http", "allocator"]
+
+[[example]]
+name              = "dual_core_sensor"
+path              = "examples/dual_core_sensor.rs"
+required-features = ["wifi", "ble", "http", "allocator"]
+
+[[example]]
+name              = "ble_central"
+path              = "examples/ble_central.rs"
+required-features = ["ble", "allocator"]
