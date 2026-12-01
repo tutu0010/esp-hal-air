@@ -163,7 +163,7 @@ impl IpConfig {
 /// Configuration for starting a Wi-Fi session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WifiConfig {
-    /// Automatically attempt reconnection if STA drops.
+    /// Automatically attempt reconnection if STA drops (default: `true`).
     pub auto_reconnect: bool,
     /// Modem power-saving mode.
     pub power_save: PowerSaveMode,
@@ -182,7 +182,7 @@ pub struct WifiConfig {
 impl Default for WifiConfig {
     fn default() -> Self {
         Self {
-            auto_reconnect: false,
+            auto_reconnect: true,
             power_save: PowerSaveMode::None,
             country_code: *b"CN",
             ip_config: IpConfig::Dhcp,
