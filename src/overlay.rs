@@ -993,6 +993,7 @@ async fn auto_reconnect_loop(
     enabled: bool,
     connect_timeout: Duration,
     stack: embassy_net::Stack<'static>,
+    ip_config: &BlockingMutex<CriticalSectionRawMutex, RefCell<crate::wifi::IpConfig>>,
     want_connected: &AtomicBool,
     reconnect_waker: &AtomicWaker,
     controller: &Option<
@@ -1021,6 +1022,7 @@ async fn auto_reconnect_loop(
         // 2. If link is up, suspend event-driven until link drops (zero timer polling).
         if stack.is_link_up() {
             stack.wait_link_down().await;
+            log::warn!("auto_reconnect: link_down observed (want_connected={})", want_connected.load(Ordering::Acquire));
         }
 
         if !want_connected.load(Ordering::Acquire) {
@@ -1039,10 +1041,24 @@ async fn auto_reconnect_loop(
                 }
                 let res = select(ctrl.connect_async(), Timer::after(connect_timeout)).await;
                 drop(ctrl);
-                if matches!(res, Either::First(Ok(_))) {
-                    let _ = select(stack.wait_link_up(), Timer::after(Duration::from_millis(500)))
-                        .await;
-                    continue;
+                match res {
+                    Either::First(Ok(_)) => {
+                        log::info!("auto_reconnect: re-associated; waiting for link_up");
+                        if matches!(ip_config.lock(|c| *c.borrow()), crate::wifi::IpConfig::Dhcp)
+                            && !stack.is_config_up()
+                        {
+                            stack.set_config_v4(embassy_net::ConfigV4::Dhcp(Default::default()));
+                        }
+                        let _ = select(stack.wait_link_up(), Timer::after(Duration::from_millis(500)))
+                            .await;
+                        continue;
+                    }
+                    Either::First(Err(err)) => {
+                        log::warn!("auto_reconnect: connect_async failed: {:?}", err);
+                    }
+                    Either::Second(()) => {
+                        log::warn!("auto_reconnect: connect_async timed out");
+                    }
                 }
             }
         }
@@ -1152,6 +1168,7 @@ async fn run_wifi_session(req_id: u32, config: crate::wifi::WifiConfig, has_phy_
                 auto_reconnect,
                 connect_timeout,
                 stack,
+                &slot.ip_config,
                 &slot.want_connected,
                 &slot.reconnect_waker,
                 &slot.controller,
