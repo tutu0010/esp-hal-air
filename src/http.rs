@@ -3,7 +3,7 @@
 //! TLS / `https://` is outside v1 scope and fails fast with [`Error::TlsNotSupported`] before
 //! performing DNS resolution or opening a TCP socket.
 
-use alloc::{boxed::Box, string::String, vec, vec::Vec};
+use alloc::{boxed::Box, string::String, vec::Vec};
 use core::{
     cell::{Cell, UnsafeCell},
     mem::ManuallyDrop,
@@ -53,7 +53,7 @@ impl Default for HttpConfig {
             timeout: Duration::from_secs(15),
             socket_timeout: Some(Duration::from_secs(10)),
             tx_buf_size: 1024,
-            rx_buf_size: 2048,
+            rx_buf_size: 2920,
             header_buf_size: 2048,
             max_body_bytes: 8192,
         }
@@ -102,18 +102,57 @@ impl HttpResponse {
 }
 
 struct HttpScratch {
-    tx_buf: UnsafeCell<Box<[u8]>>,
-    rx_buf: UnsafeCell<Box<[u8]>>,
+    /// Single contiguous slab partitioned into:
+    /// `[tx_buf (tx_len) | rx_buf (rx_len) | header_buf (header_len) | http_tx_buf (HTTP_TX_COALESCE_BYTES)]`.
+    slab: Box<[UnsafeCell<u8>]>,
+    tx_len: usize,
+    rx_len: usize,
+    header_len: usize,
     in_use: Cell<bool>,
 }
 
 impl HttpScratch {
     fn new(config: HttpConfig) -> Self {
+        let total = config.tx_buf_size
+            + config.rx_buf_size
+            + config.header_buf_size
+            + HTTP_TX_COALESCE_BYTES;
+        let mut slab = Vec::with_capacity(total);
+        slab.resize_with(total, || UnsafeCell::new(0));
         Self {
-            tx_buf: UnsafeCell::new(vec![0u8; config.tx_buf_size].into_boxed_slice()),
-            rx_buf: UnsafeCell::new(vec![0u8; config.rx_buf_size].into_boxed_slice()),
+            slab: slab.into_boxed_slice(),
+            tx_len: config.tx_buf_size,
+            rx_len: config.rx_buf_size,
+            header_len: config.header_buf_size,
             in_use: Cell::new(false),
         }
+    }
+
+    /// # Safety
+    /// Caller must hold `in_use == true` exclusively for the TCP socket lifetime.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn tcp_bufs_mut(&self) -> (&mut [u8], &mut [u8]) {
+        let base = self.slab.as_ptr() as *mut u8;
+        let tx = unsafe { core::slice::from_raw_parts_mut(base, self.tx_len) };
+        let rx = unsafe { core::slice::from_raw_parts_mut(base.add(self.tx_len), self.rx_len) };
+        (rx, tx)
+    }
+
+    /// # Safety
+    /// Caller must hold `&mut HttpClient` exclusively; returns slices in `[tx_len + rx_len ..]`
+    /// which are strictly disjoint from `tcp_bufs_mut()`.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn http_bufs_mut(&self) -> (&mut [u8], &mut [u8]) {
+        let base = self.slab.as_ptr() as *mut u8;
+        let http_off = self.tx_len + self.rx_len;
+        let header = unsafe { core::slice::from_raw_parts_mut(base.add(http_off), self.header_len) };
+        let http_tx = unsafe {
+            core::slice::from_raw_parts_mut(
+                base.add(http_off + self.header_len),
+                HTTP_TX_COALESCE_BYTES,
+            )
+        };
+        (header, http_tx)
     }
 }
 
@@ -189,10 +228,9 @@ impl<'d> embedded_nal_async::TcpConnect for AirTcpConnect<'d> {
         }
         self.scratch.in_use.set(true);
 
-        // SAFETY: `in_use` guarantees exclusive access to `rx_buf`/`tx_buf` until
-        // `AirTcpConnection::drop` drops `TcpSocket` and clears `in_use`.
-        let rx_slice: &'a mut [u8] = unsafe { &mut *self.scratch.rx_buf.get() };
-        let tx_slice: &'a mut [u8] = unsafe { &mut *self.scratch.tx_buf.get() };
+        // SAFETY: `in_use` guarantees exclusive access to the `rx_buf`/`tx_buf` slab regions
+        // until `AirTcpConnection::drop` drops `TcpSocket` and clears `in_use`.
+        let (rx_slice, tx_slice) = unsafe { self.scratch.tcp_bufs_mut() };
 
         let mut socket = embassy_net::tcp::TcpSocket::new(self.stack, rx_slice, tx_slice);
         socket.set_timeout(self.socket_timeout);
@@ -212,6 +250,7 @@ impl<'d> embedded_nal_async::TcpConnect for AirTcpConnect<'d> {
 
 struct AirDns<'a> {
     stack: Stack<'a>,
+    slot: &'a WifiSlot,
 }
 
 impl embedded_nal_async::Dns for AirDns<'_> {
@@ -233,9 +272,15 @@ impl embedded_nal_async::Dns for AirDns<'_> {
         if let Ok(ip) = host.parse::<Ipv4Addr>() {
             return Ok(IpAddr::V4(ip));
         }
+        if let Some(ip) = self.slot.dns_cache_get(host) {
+            return Ok(IpAddr::V4(ip));
+        }
         let addrs = self.stack.dns_query(host, DnsQueryType::A).await?;
         match addrs.first() {
-            Some(IpAddress::Ipv4(ip)) => Ok(IpAddr::V4(*ip)),
+            Some(IpAddress::Ipv4(ip)) => {
+                self.slot.dns_cache_put(host, *ip);
+                Ok(IpAddr::V4(*ip))
+            }
             None => Err(embassy_net::dns::Error::Failed),
         }
     }
@@ -276,32 +321,69 @@ fn map_reqwless_error(err: reqwless::Error) -> Error {
     }
 }
 
+const INLINE_HEADERS_CAP: usize = 16;
+
+#[allow(clippy::large_enum_variant)]
+enum MergedHeaders<'a> {
+    Inline(heapless::Vec<(&'a str, &'a str), INLINE_HEADERS_CAP>),
+    Heap(Vec<(&'a str, &'a str)>),
+}
+
+impl<'a> MergedHeaders<'a> {
+    fn as_slice(&self) -> &[(&'a str, &'a str)] {
+        match self {
+            Self::Inline(v) => v.as_slice(),
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
 fn build_headers<'a>(
     user_headers: &[(&'a str, &'a str)],
     content_type: Option<&'a str>,
-) -> Vec<(&'a str, &'a str)> {
-    let mut out = Vec::with_capacity(user_headers.len() + 2);
+) -> MergedHeaders<'a> {
     let mut has_connection = false;
     let mut has_content_type = false;
 
-    for &(k, v) in user_headers {
+    for &(k, _) in user_headers {
         if k.eq_ignore_ascii_case("connection") {
             has_connection = true;
         }
         if k.eq_ignore_ascii_case("content-type") {
             has_content_type = true;
         }
-        out.push((k, v));
     }
-    if let Some(ct) = content_type
-        && !has_content_type
-    {
-        out.push(("Content-Type", ct));
+
+    let extra = usize::from(content_type.is_some() && !has_content_type) + usize::from(!has_connection);
+    let total = user_headers.len() + extra;
+
+    if total <= INLINE_HEADERS_CAP {
+        let mut out = heapless::Vec::new();
+        for &h in user_headers {
+            let _ = out.push(h);
+        }
+        if let Some(ct) = content_type
+            && !has_content_type
+        {
+            let _ = out.push(("Content-Type", ct));
+        }
+        if !has_connection {
+            let _ = out.push(("Connection", "close"));
+        }
+        MergedHeaders::Inline(out)
+    } else {
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(user_headers);
+        if let Some(ct) = content_type
+            && !has_content_type
+        {
+            out.push(("Content-Type", ct));
+        }
+        if !has_connection {
+            out.push(("Connection", "close"));
+        }
+        MergedHeaders::Heap(out)
     }
-    if !has_connection {
-        out.push(("Connection", "close"));
-    }
-    out
 }
 
 /// Bounded, plain-TCP async HTTP/1.1 client wrapping `reqwless` and bound to a [`Net`] handle.
@@ -311,8 +393,6 @@ pub struct HttpClient {
     net: Net,
     config: HttpConfig,
     scratch: HttpScratch,
-    header_buf: Box<[u8]>,
-    http_tx_buf: Box<[u8]>,
 }
 
 impl HttpClient {
@@ -323,8 +403,6 @@ impl HttpClient {
             net,
             config,
             scratch: HttpScratch::new(config),
-            header_buf: vec![0u8; config.header_buf_size].into_boxed_slice(),
-            http_tx_buf: vec![0u8; HTTP_TX_COALESCE_BYTES].into_boxed_slice(),
         }
     }
 
@@ -335,8 +413,6 @@ impl HttpClient {
             net,
             config,
             scratch: HttpScratch::new(config),
-            header_buf: vec![0u8; config.header_buf_size].into_boxed_slice(),
-            http_tx_buf: vec![0u8; HTTP_TX_COALESCE_BYTES].into_boxed_slice(),
         })
     }
 
@@ -408,10 +484,11 @@ impl HttpClient {
             scratch: &self.scratch,
             socket_timeout: self.config.socket_timeout,
         };
-        let dns = AirDns { stack };
+        let dns = AirDns { stack, slot };
         let max_body = self.config.max_body_bytes;
-        let header_buf = &mut *self.header_buf;
-        let http_tx_buf = &mut *self.http_tx_buf;
+        // SAFETY: `&mut self` guarantees exclusive access to the `header_buf`/`http_tx_buf`
+        // regions of the slab, which are strictly disjoint from `tcp_bufs_mut()`.
+        let (header_buf, http_tx_buf) = unsafe { self.scratch.http_bufs_mut() };
 
         let fut = async {
             let mut client = reqwless::client::HttpClient::new(&tcp, &dns);
@@ -419,7 +496,7 @@ impl HttpClient {
                 .request(method, url)
                 .await
                 .map_err(map_reqwless_error)?
-                .headers(&merged_headers)
+                .headers(merged_headers.as_slice())
                 .into_buffered(http_tx_buf);
 
             let (status, content_type, content_length, out_body) = if let Some(payload) = body {
@@ -474,9 +551,10 @@ impl HttpClient {
             scratch: &self.scratch,
             socket_timeout: self.config.socket_timeout,
         };
-        let dns = AirDns { stack };
-        let header_buf = &mut *self.header_buf;
-        let http_tx_buf = &mut *self.http_tx_buf;
+        let dns = AirDns { stack, slot };
+        // SAFETY: `&mut self` guarantees exclusive access to the `header_buf`/`http_tx_buf`
+        // regions of the slab, which are strictly disjoint from `tcp_bufs_mut()`.
+        let (header_buf, http_tx_buf) = unsafe { self.scratch.http_bufs_mut() };
 
         let fut = async {
             let mut client = reqwless::client::HttpClient::new(&tcp, &dns);
@@ -484,7 +562,7 @@ impl HttpClient {
                 .request(method, url)
                 .await
                 .map_err(map_reqwless_error)?
-                .headers(&merged_headers)
+                .headers(merged_headers.as_slice())
                 .into_buffered(http_tx_buf);
 
             if let Some(payload) = body {

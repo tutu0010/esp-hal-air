@@ -1,27 +1,27 @@
 fn main() {
     linker_be_nice();
-    emit_wifi_sockets_config();
+    emit_usize_env("ESP_HAL_AIR_WIFI_SOCKETS", 8, 2);
+    emit_usize_env("ESP_HAL_AIR_BLE_CONNS", 2, 1);
+    emit_usize_env("ESP_HAL_AIR_BLE_CHANNELS", 2, 1);
+    emit_usize_env("ESP_HAL_AIR_BLE_SCAN_QUEUE_CAP", 12, 1);
     // make sure linkall.x is the last linker script (otherwise might cause problems with flip-link)
     println!("cargo:rustc-link-arg=-Tlinkall.x");
 }
 
-fn emit_wifi_sockets_config() {
-    println!("cargo:rerun-if-env-changed=ESP_HAL_AIR_WIFI_SOCKETS");
-    let wifi_sockets: usize = match std::env::var("ESP_HAL_AIR_WIFI_SOCKETS") {
+fn emit_usize_env(name: &str, default: usize, min: usize) {
+    println!("cargo:rerun-if-env-changed={name}");
+    let val: usize = match std::env::var(name) {
         Ok(raw) => {
             let parsed = raw
                 .trim()
                 .parse::<usize>()
-                .expect("ESP_HAL_AIR_WIFI_SOCKETS must be a positive integer");
-            assert!(
-                parsed >= 2,
-                "ESP_HAL_AIR_WIFI_SOCKETS must be at least 2 (reserved for DNS and DHCPv4)"
-            );
+                .unwrap_or_else(|_| panic!("{name} must be a positive integer"));
+            assert!(parsed >= min, "{name} must be at least {min}");
             parsed
         }
-        Err(_) => 8,
+        Err(_) => default,
     };
-    println!("cargo:rustc-env=ESP_HAL_AIR_WIFI_SOCKETS={wifi_sockets}");
+    println!("cargo:rustc-env={name}={val}");
 }
 
 fn linker_be_nice() {

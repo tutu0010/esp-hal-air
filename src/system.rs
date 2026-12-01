@@ -10,7 +10,6 @@ use core::{
 use embassy_executor::Spawner;
 use embassy_time::Duration;
 use esp_hal::{
-    clock::CpuClock,
     peripherals::{
         ADC1, ADC2, AES, APB_CTRL, BB, DPORT, DAC1, DAC2, DMA_I2S0, DMA_I2S1, DMA_SPI2,
         DMA_SPI3, EMAC_DMA, EMAC_EXT, EMAC_MAC, FLASH, FLASH_ENCRYPTION, FRC_TIMER, GPIO, GPIO0,
@@ -37,6 +36,8 @@ const STATE_READY: u8 = 2;
 
 static INIT_STATE: AtomicU8 = AtomicU8::new(STATE_UNINIT);
 
+pub use esp_hal::clock::CpuClock;
+
 /// Configuration options for [`init`] and [`init_with_peripherals`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RadioConfig {
@@ -51,15 +52,18 @@ pub struct RadioConfig {
     pub radio_heap_bytes: usize,
     /// Default grace period for cooperative handle-lease draining during `stop()` / switching.
     pub stop_drain_timeout: Duration,
+    /// CPU clock frequency configured by [`init`] (default: `CpuClock::max()`, i.e. 240 MHz).
+    pub cpu_clock: CpuClock,
 }
 
 impl Default for RadioConfig {
     fn default() -> Self {
         Self {
             reclaimed_heap_bytes: MAX_RECLAIMED_BYTES,
-            primary_heap_bytes: 48 * 1024,
+            primary_heap_bytes: crate::radio_heap::MAX_PRIMARY_BYTES,
             radio_heap_bytes: 76 * 1024,
             stop_drain_timeout: Duration::from_millis(250),
+            cpu_clock: CpuClock::max(),
         }
     }
 }
@@ -521,16 +525,16 @@ pub fn memory_stats() -> MemoryStats {
     }
 }
 
-/// Initialize the ESP32 at 240 MHz, configure Zone A & Zone B heaps, start `esp-rtos`
-/// (Embassy time driver & preemption), spawn the persistent `radio_supervisor` task, and
-/// return `(Radio, Board, Core1)`.
+/// Initialize the ESP32 at `config.cpu_clock` (default 240 MHz), configure Zone A & Zone B heaps,
+/// start `esp-rtos` (Embassy time driver & preemption), spawn the persistent `radio_supervisor`
+/// task, and return `(Radio, Board, Core1)`.
 ///
 /// Must be called once from your `#[esp_rtos::main]` entrypoint.
 pub fn init(spawner: Spawner, config: RadioConfig) -> Result<(Radio, Board, Core1)> {
     init_inner(
         spawner,
         || {
-            let hal_config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
+            let hal_config = esp_hal::Config::default().with_cpu_clock(config.cpu_clock);
             esp_hal::init(hal_config)
         },
         config,

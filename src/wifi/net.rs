@@ -105,6 +105,7 @@ impl Net {
         }
         lease.stack().set_config_v4(ip_config.into_embassy_v4());
         slot.set_ip_config(ip_config);
+        slot.dns_cache_clear();
         Ok(())
     }
 
@@ -139,6 +140,9 @@ impl Net {
         if let Ok(ip) = host.parse::<Ipv4Addr>() {
             return Ok(ip);
         }
+        if let Some(ip) = lease.slot().dns_cache_get(host) {
+            return Ok(ip);
+        }
         match select3(
             lease.stack().dns_query(host, DnsQueryType::A),
             self.wait_draining(),
@@ -146,10 +150,13 @@ impl Net {
         )
         .await
         {
-            Either3::First(Ok(addrs)) => addrs
-                .first()
-                .map(|IpAddress::Ipv4(ip)| *ip)
-                .ok_or(Error::DnsFailed),
+            Either3::First(Ok(addrs)) => match addrs.first() {
+                Some(IpAddress::Ipv4(ip)) => {
+                    lease.slot().dns_cache_put(host, *ip);
+                    Ok(*ip)
+                }
+                None => Err(Error::DnsFailed),
+            },
             Either3::First(Err(_)) | Either3::Third(()) => Err(Error::DnsFailed),
             Either3::Second(()) => Err(Error::RadioStopped),
         }

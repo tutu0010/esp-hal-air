@@ -35,7 +35,7 @@ use crate::{Error, Result};
 pub(crate) const MAX_RECLAIMED_BYTES: usize = 98_768;
 
 /// Maximum primary internal DRAM heap buffer reserved in `dram_seg`.
-pub(crate) const MAX_PRIMARY_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_PRIMARY_BYTES: usize = 48 * 1024;
 
 /// Minimum usable region size accepted by `esp-alloc`'s `linked_list_allocator`.
 pub(crate) const MIN_HEAP_REGION_BYTES: usize = 64;
@@ -62,12 +62,20 @@ pub(crate) fn validate_heap_config(config: RadioConfig) -> Result<()> {
     Ok(())
 }
 
+/// Header size (bytes) prepended to each Zone B allocation to preserve 8-byte alignment.
+#[cfg(all(feature = "quarantined-radio-heap", not(feature = "system-radio-heap")))]
+const HEADER_SIZE: usize = 8;
+
+/// Alignment (bytes) guaranteed for every Zone B C-ABI allocation.
+#[cfg(all(feature = "quarantined-radio-heap", not(feature = "system-radio-heap")))]
+const ALLOC_ALIGN: usize = 8;
+
 #[cfg(any(
     feature = "allocator",
     all(feature = "quarantined-radio-heap", not(feature = "system-radio-heap"))
 ))]
 #[esp_hal::ram(reclaimed)]
-static mut RECLAIMED_ARENA: MaybeUninit<[u32; MAX_RECLAIMED_BYTES / 4]> = MaybeUninit::uninit();
+static mut RECLAIMED_ARENA: MaybeUninit<[u64; MAX_RECLAIMED_BYTES / 8]> = MaybeUninit::uninit();
 
 #[cfg(feature = "allocator")]
 static mut PRIMARY_ARENA: MaybeUninit<[u32; MAX_PRIMARY_BYTES / 4]> = MaybeUninit::uninit();
@@ -81,6 +89,10 @@ pub struct RadioHeapStats {
     pub free_bytes: usize,
     /// Number of active (un-freed) C/radio allocations in Zone B.
     pub live_allocs: usize,
+    /// Peak used bytes observed in Zone B.
+    pub peak_used_bytes: usize,
+    /// Number of failed allocations in Zone B.
+    pub failed_allocs: u32,
     /// Number of successful O(1) resets performed on Zone B.
     pub reset_count: u32,
 }
@@ -90,6 +102,11 @@ struct RadioHeapInner {
     heap: esp_alloc::EspHeap,
     base: usize,
     size: usize,
+    initial_free_bytes: usize,
+    used_bytes: usize,
+    free_bytes: usize,
+    peak_used_bytes: usize,
+    failed_allocs: u32,
     live_allocs: usize,
     reset_count: u32,
     initialized: bool,
@@ -102,6 +119,11 @@ impl RadioHeapInner {
             heap: esp_alloc::EspHeap::empty(),
             base: 0,
             size: 0,
+            initial_free_bytes: 0,
+            used_bytes: 0,
+            free_bytes: 0,
+            peak_used_bytes: 0,
+            failed_allocs: 0,
             live_allocs: 0,
             reset_count: 0,
             initialized: false,
@@ -119,32 +141,47 @@ impl RadioHeapInner {
         }
         self.base = base as usize;
         self.size = size;
+        self.initial_free_bytes = self.heap.free_caps(MemoryCapability::Internal.into());
+        self.used_bytes = 0;
+        self.free_bytes = self.initial_free_bytes;
+        self.peak_used_bytes = 0;
+        self.failed_allocs = 0;
         self.live_allocs = 0;
         self.initialized = true;
     }
 
     fn alloc_with_header(&mut self, size: usize) -> *mut u8 {
         if !self.initialized {
+            self.failed_allocs = self.failed_allocs.saturating_add(1);
             return core::ptr::null_mut();
         }
         // Guarantee at least 1 payload byte so the returned user pointer is strictly < arena end.
         let user_size = size.max(1);
-        let Some(total_size) = user_size.checked_add(4) else {
+        let Some(total_size) = user_size.checked_add(HEADER_SIZE) else {
+            self.failed_allocs = self.failed_allocs.saturating_add(1);
             return core::ptr::null_mut();
         };
-        let Ok(layout) = Layout::from_size_align(total_size, 4) else {
+        let Ok(layout) = Layout::from_size_align(total_size, ALLOC_ALIGN) else {
+            self.failed_allocs = self.failed_allocs.saturating_add(1);
             return core::ptr::null_mut();
         };
-        // SAFETY: `total_size >= 5` is non-zero and 4-byte aligned.
+        // SAFETY: `total_size >= HEADER_SIZE + 1` is non-zero and 8-byte aligned.
         let raw = unsafe { self.heap.alloc_caps(MemoryCapability::Internal.into(), layout) };
         if raw.is_null() {
+            self.failed_allocs = self.failed_allocs.saturating_add(1);
             return core::ptr::null_mut();
         }
-        // SAFETY: `raw` is 4-byte aligned with at least `total_size >= 5` bytes.
+        let block_size = total_size.next_multiple_of(ALLOC_ALIGN);
+        // SAFETY: `raw` is 8-byte aligned with at least `total_size >= 9` bytes.
         unsafe {
             *(raw as *mut usize) = total_size;
             self.live_allocs = self.live_allocs.saturating_add(1);
-            raw.add(4)
+            self.used_bytes = self.used_bytes.saturating_add(block_size);
+            if self.used_bytes > self.peak_used_bytes {
+                self.peak_used_bytes = self.used_bytes;
+            }
+            self.free_bytes = self.initial_free_bytes.saturating_sub(self.used_bytes);
+            raw.add(HEADER_SIZE)
         }
     }
 
@@ -154,15 +191,16 @@ impl RadioHeapInner {
         }
         let addr = ptr as usize;
         let end = self.base.saturating_add(self.size);
-        if addr & 0b11 != 0 || addr < self.base.saturating_add(4) || addr >= end {
+        if addr & (ALLOC_ALIGN - 1) != 0 || addr < self.base.saturating_add(HEADER_SIZE) || addr >= end
+        {
             log::warn!("radio_heap::free ignored out-of-zone pointer {:#x}", addr);
             return;
         }
-        // SAFETY: `ptr` is 4-byte aligned, lies within `[base + 4, base + size)`, and has a 4-byte header.
+        // SAFETY: `ptr` is 8-byte aligned, lies within `[base + HEADER_SIZE, base + size)`, and has an 8-byte header.
         unsafe {
-            let raw = ptr.sub(4);
+            let raw = ptr.sub(HEADER_SIZE);
             let total_size = *(raw as *const usize);
-            if total_size < 5 || (raw as usize).saturating_add(total_size) > end {
+            if total_size < HEADER_SIZE + 1 || (raw as usize).saturating_add(total_size) > end {
                 log::warn!(
                     "radio_heap::free ignored corrupted header size={} at {:#x}",
                     total_size,
@@ -170,9 +208,12 @@ impl RadioHeapInner {
                 );
                 return;
             }
-            let layout = Layout::from_size_align_unchecked(total_size, 4);
+            let layout = Layout::from_size_align_unchecked(total_size, ALLOC_ALIGN);
             GlobalAlloc::dealloc(&self.heap, raw, layout);
             self.live_allocs = self.live_allocs.saturating_sub(1);
+            let block_size = total_size.next_multiple_of(ALLOC_ALIGN);
+            self.used_bytes = self.used_bytes.saturating_sub(block_size);
+            self.free_bytes = self.initial_free_bytes.saturating_sub(self.used_bytes);
         }
     }
 
@@ -181,11 +222,13 @@ impl RadioHeapInner {
             return self.alloc_with_header(new_size);
         }
         if !self.initialized {
+            self.failed_allocs = self.failed_allocs.saturating_add(1);
             return core::ptr::null_mut();
         }
         let addr = ptr as usize;
         let end = self.base.saturating_add(self.size);
-        if addr & 0b11 != 0 || addr < self.base.saturating_add(4) || addr >= end {
+        if addr & (ALLOC_ALIGN - 1) != 0 || addr < self.base.saturating_add(HEADER_SIZE) || addr >= end
+        {
             log::warn!(
                 "radio_heap::realloc ignored out-of-zone pointer {:#x}",
                 addr
@@ -193,9 +236,10 @@ impl RadioHeapInner {
             return core::ptr::null_mut();
         }
 
-        // SAFETY: `ptr` is 4-byte aligned and within Zone B; read header before allocating.
-        let old_total_size = unsafe { *(ptr.sub(4) as *const usize) };
-        if old_total_size < 5 || (addr - 4).saturating_add(old_total_size) > end {
+        // SAFETY: `ptr` is 8-byte aligned and within Zone B; read header before allocating.
+        let old_total_size = unsafe { *(ptr.sub(HEADER_SIZE) as *const usize) };
+        if old_total_size < HEADER_SIZE + 1 || (addr - HEADER_SIZE).saturating_add(old_total_size) > end
+        {
             log::warn!(
                 "radio_heap::realloc ignored corrupted header size={} at {:#x}",
                 old_total_size,
@@ -203,7 +247,12 @@ impl RadioHeapInner {
             );
             return core::ptr::null_mut();
         }
-        let old_user_size = old_total_size - 4;
+        let old_user_size = old_total_size - HEADER_SIZE;
+
+        // In-place shrink / no-op when the existing block already satisfies `new_size`.
+        if new_size <= old_user_size {
+            return ptr;
+        }
 
         let new_ptr = self.alloc_with_header(new_size);
         if new_ptr.is_null() {
@@ -242,6 +291,8 @@ impl RadioHeapInner {
                 MemoryCapability::Internal.into(),
             ));
         }
+        self.used_bytes = 0;
+        self.free_bytes = self.initial_free_bytes;
         self.reset_count = self.reset_count.saturating_add(1);
         Ok(())
     }
@@ -252,13 +303,17 @@ impl RadioHeapInner {
                 total_bytes: 0,
                 free_bytes: 0,
                 live_allocs: 0,
+                peak_used_bytes: 0,
+                failed_allocs: self.failed_allocs,
                 reset_count: self.reset_count,
             };
         }
         RadioHeapStats {
             total_bytes: self.size,
-            free_bytes: self.heap.free_caps(MemoryCapability::Internal.into()),
+            free_bytes: self.free_bytes,
             live_allocs: self.live_allocs,
+            peak_used_bytes: self.peak_used_bytes,
+            failed_allocs: self.failed_allocs,
             reset_count: self.reset_count,
         }
     }
@@ -348,6 +403,8 @@ pub(crate) fn radio_heap_stats() -> RadioHeapStats {
             total_bytes: 0,
             free_bytes: 0,
             live_allocs: 0,
+            peak_used_bytes: 0,
+            failed_allocs: 0,
             reset_count: 0,
         }
     }
@@ -465,7 +522,7 @@ pub unsafe extern "C" fn get_free_internal_heap_size() -> usize {
         if !guard.initialized {
             0
         } else {
-            guard.heap.free_caps(MemoryCapability::Internal.into())
+            guard.free_bytes
         }
     })
 }

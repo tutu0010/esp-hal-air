@@ -2,6 +2,7 @@
 //! Quarantined Overlay & Epoch-Lease runtime.
 
 use core::{
+    cell::RefCell,
     future::{Future, poll_fn},
     mem::ManuallyDrop,
     ops::RangeInclusive,
@@ -10,11 +11,14 @@ use core::{
 };
 
 use embassy_futures::select::{Either, Either3, select, select3};
-use embassy_sync::waitqueue::AtomicWaker;
+use embassy_sync::{
+    blocking_mutex::{Mutex as BlockingMutex, raw::CriticalSectionRawMutex},
+    waitqueue::AtomicWaker,
+};
 use embassy_time::{Duration, Timer};
 use heapless::Vec;
 use trouble_host::{
-    attribute::{Characteristic, CharacteristicProp, Uuid as TroubleUuid},
+    attribute::{Characteristic, CharacteristicProp, CharacteristicProps, Uuid as TroubleUuid},
     connection::Connection,
     gatt::{GattClient, Notification, NotificationListener, ServiceHandle},
     prelude::DefaultPacketPool,
@@ -152,6 +156,8 @@ impl Drop for TaskGuard<'_> {
     }
 }
 
+type CharPropsCache = Option<(RangeInclusive<u16>, Vec<(u16, CharacteristicProps), 32>)>;
+
 /// Epoch-leased BLE Central GATT Client.
 ///
 /// Automatically pumps the underlying `trouble-host` GATT client RX task during sequential calls,
@@ -164,6 +170,7 @@ pub struct BleGattClient<const MAX_SERVICES: usize = 16> {
     task_active: AtomicBool,
     run_active: AtomicBool,
     driver_waker: AtomicWaker,
+    char_props_cache: BlockingMutex<CriticalSectionRawMutex, RefCell<CharPropsCache>>,
     epoch: u32,
     _lease: BleLease<'static>,
 }
@@ -191,6 +198,7 @@ impl<const MAX_SERVICES: usize> BleGattClient<MAX_SERVICES> {
             task_active: AtomicBool::new(false),
             run_active: AtomicBool::new(false),
             driver_waker: AtomicWaker::new(),
+            char_props_cache: BlockingMutex::new(RefCell::new(None)),
             epoch,
             _lease: lease,
         }
@@ -396,14 +404,34 @@ impl<const MAX_SERVICES: usize> BleGattClient<MAX_SERVICES> {
             .await?
             .map_err(|_| Error::BleError)?;
         let mut out = Vec::new();
+        let mut cached = Vec::<(u16, CharacteristicProps), 32>::new();
         for ch in raw {
+            let _ = cached.push((ch.handle, ch.props));
             out.push(BleRemoteChar {
                 inner: ch,
                 uuid: None,
             })
             .map_err(|_| Error::BleError)?;
         }
+        self.char_props_cache.lock(|cell| {
+            *cell.borrow_mut() = Some((service.handle_range(), cached));
+        });
         Ok(out)
+    }
+
+    fn cached_char_props(&self, service: &BleService, handle: u16) -> Option<CharacteristicProps> {
+        let range = service.handle_range();
+        self.char_props_cache.lock(|cell| {
+            let guard = cell.borrow();
+            let (cached_range, entries) = guard.as_ref()?;
+            if *cached_range != range {
+                return None;
+            }
+            entries
+                .iter()
+                .find(|(h, _)| *h == handle)
+                .map(|(_, props)| *props)
+        })
     }
 
     /// Look up a specific characteristic inside `service` by UUID (also discovering its CCCD if
@@ -424,12 +452,15 @@ impl<const MAX_SERVICES: usize> BleGattClient<MAX_SERVICES> {
             .map_err(|_| Error::BleError)?;
         // `trouble-host` 0.6.0's `characteristic_by_uuid` overwrites `props` with the following
         // characteristic's properties when the target has a CCCD; recover accurate `props` from
-        // `characteristics()` when a CCCD is present.
-        if ch.cccd_handle.is_some()
-            && let Ok(chars) = self.characteristics::<32>(service).await
-            && let Some(matched) = chars.iter().find(|c| c.handle() == ch.handle)
-        {
-            ch.props = matched.inner.props;
+        // the per-service cache or `characteristics()` when a CCCD is present.
+        if ch.cccd_handle.is_some() {
+            if let Some(props) = self.cached_char_props(service, ch.handle) {
+                ch.props = props;
+            } else if let Ok(chars) = self.characteristics::<32>(service).await
+                && let Some(matched) = chars.iter().find(|c| c.handle() == ch.handle)
+            {
+                ch.props = matched.inner.props;
+            }
         }
         Ok(BleRemoteChar {
             inner: ch,
@@ -447,9 +478,21 @@ impl<const MAX_SERVICES: usize> BleGattClient<MAX_SERVICES> {
 
     /// Read and decode a typed `FromGatt` value from `ch`.
     pub async fn read<T: FromGatt>(&self, ch: &BleRemoteChar) -> Result<T> {
-        let mut buf = [0u8; 256];
-        let n = self.read_bytes(ch, &mut buf).await?;
-        T::from_gatt(&buf[..n]).map_err(|_| Error::BleError)
+        if T::MAX_SIZE <= 32 {
+            let mut buf = [0u8; 32];
+            let cap = T::MAX_SIZE.max(1);
+            let n = self.read_bytes(ch, &mut buf[..cap]).await?;
+            T::from_gatt(&buf[..n]).map_err(|_| Error::BleError)
+        } else if T::MAX_SIZE <= 64 {
+            let mut buf = [0u8; 64];
+            let n = self.read_bytes(ch, &mut buf[..T::MAX_SIZE]).await?;
+            T::from_gatt(&buf[..n]).map_err(|_| Error::BleError)
+        } else {
+            let mut buf = [0u8; 256];
+            let cap = T::MAX_SIZE.min(buf.len());
+            let n = self.read_bytes(ch, &mut buf[..cap]).await?;
+            T::from_gatt(&buf[..n]).map_err(|_| Error::BleError)
+        }
     }
 
     /// Read a characteristic within `service` directly by UUID into `dest`.

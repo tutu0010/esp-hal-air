@@ -9,7 +9,7 @@ pub use crate::overlay::RadioMode;
 pub use crate::radio_heap::RadioHeapStats;
 pub use crate::sync;
 pub use crate::system::{
-    Board, Core1, Core1Guard, Core1Stack, MemoryStats, Radio, RadioConfig, init,
+    Board, Core1, Core1Guard, Core1Stack, CpuClock, MemoryStats, Radio, RadioConfig, init,
     init_with_peripherals, memory_stats,
 };
 

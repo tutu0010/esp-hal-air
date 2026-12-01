@@ -11,7 +11,6 @@ use core::{
     task::Poll,
 };
 
-use embassy_futures::select::{Either, select};
 use embassy_sync::{
     blocking_mutex::{Mutex as BlockingMutex, raw::CriticalSectionRawMutex},
     waitqueue::MultiWakerRegistration,
@@ -213,28 +212,6 @@ enum StopReason {
     RadioDraining,
 }
 
-async fn run_all_workers(workers: &mut [Pin<Box<dyn Future<Output = ()> + '_>>]) {
-    let mut done = vec![false; workers.len()];
-    poll_fn(|cx| {
-        let mut all_done = true;
-        for (idx, worker) in workers.iter_mut().enumerate() {
-            if !done[idx] {
-                if worker.as_mut().poll(cx).is_ready() {
-                    done[idx] = true;
-                } else {
-                    all_done = false;
-                }
-            }
-        }
-        if all_done {
-            Poll::Ready(())
-        } else {
-            Poll::Pending
-        }
-    })
-    .await;
-}
-
 /// Plain-TCP async HTTP/1.1 server wrapping [`picoserve`] and bound to a [`Net`] handle.
 ///
 /// Serves up to [`HttpServerConfig::max_connections`] concurrent connections and cancels cleanly
@@ -317,58 +294,83 @@ impl HttpServer {
         let pico_cfg = self.config.into_picoserve();
         let bus = ShutdownBus::new();
 
-        let mut workers: Vec<Pin<Box<dyn Future<Output = ()> + '_>>> =
-            Vec::with_capacity(self.config.max_connections);
-
-        for id in 0..self.config.max_connections {
-            let app = router.shared().with_state(state);
-            let rx_size = self.config.rx_buf_size;
-            let tx_size = self.config.tx_buf_size;
-            let http_size = self.config.http_buf_size;
-            let port = self.config.port;
-            let shutdown_timeout = self.config.shutdown_timeout;
-            let bus_ref = &bus;
-            let cfg_ref = &pico_cfg;
-
-            workers.push(Box::pin(async move {
-                let mut rx_buf = vec![0u8; rx_size].into_boxed_slice();
-                let mut tx_buf = vec![0u8; tx_size].into_boxed_slice();
-                let mut http_buf = vec![0u8; http_size].into_boxed_slice();
-                let _ = picoserve::Server::new(&app, cfg_ref, &mut http_buf)
-                    .with_graceful_shutdown(bus_ref.wait(), shutdown_timeout)
-                    .listen_and_serve(id, stack, port, &mut rx_buf, &mut tx_buf)
-                    .await;
-            }));
-        }
+        let rx_size = self.config.rx_buf_size;
+        let tx_size = self.config.tx_buf_size;
+        let http_size = self.config.http_buf_size;
+        let per_conn = rx_size + tx_size + http_size;
+        let mut slab = vec![0u8; per_conn * self.config.max_connections].into_boxed_slice();
+        let port = self.config.port;
+        let shutdown_timeout = self.config.shutdown_timeout;
+        let bound = shutdown_timeout + Duration::from_millis(50);
 
         let stop_reason = {
-            let mut workers_fut = core::pin::pin!(run_all_workers(&mut workers));
-            let mut stop_fut = core::pin::pin!(select(shutdown, self.net.wait_draining()));
+            let mut workers: Vec<Option<Pin<Box<dyn Future<Output = ()> + '_>>>> =
+                Vec::with_capacity(self.config.max_connections);
+            for (id, conn_buf) in slab.chunks_exact_mut(per_conn).enumerate() {
+                let app = router.shared().with_state(state);
+                let bus_ref = &bus;
+                let cfg_ref = &pico_cfg;
 
-            match select(workers_fut.as_mut(), stop_fut.as_mut()).await {
-                Either::First(()) => {
-                    if self.net.is_active() {
-                        StopReason::UserSignal
-                    } else {
-                        StopReason::RadioDraining
+                workers.push(Some(Box::pin(async move {
+                    let (rx_buf, rest) = conn_buf.split_at_mut(rx_size);
+                    let (tx_buf, http_buf) = rest.split_at_mut(tx_size);
+                    let _ = picoserve::Server::new(&app, cfg_ref, http_buf)
+                        .with_graceful_shutdown(bus_ref.wait(), shutdown_timeout)
+                        .listen_and_serve(id, stack, port, rx_buf, tx_buf)
+                        .await;
+                })));
+            }
+
+            let mut shutdown_fut = core::pin::pin!(shutdown);
+            let mut drain_fut = core::pin::pin!(self.net.wait_draining());
+            let mut stop_reason: Option<StopReason> = None;
+            let mut shutdown_timer: Option<Timer> = None;
+
+            poll_fn(|cx| {
+                if stop_reason.is_none() {
+                    if shutdown_fut.as_mut().poll(cx).is_ready() {
+                        stop_reason = Some(StopReason::UserSignal);
+                        bus.trigger();
+                        shutdown_timer = Some(Timer::after(bound));
+                    } else if drain_fut.as_mut().poll(cx).is_ready() {
+                        stop_reason = Some(StopReason::RadioDraining);
+                        bus.trigger();
+                        shutdown_timer = Some(Timer::after(bound));
                     }
                 }
-                Either::Second(reason) => {
-                    let mapped = match reason {
-                        Either::First(()) => StopReason::UserSignal,
-                        Either::Second(()) => StopReason::RadioDraining,
-                    };
-                    bus.trigger();
-                    // Bound total graceful teardown so a stalled peer cannot delay `WifiLease`
-                    // release past `drain_timeout` and trigger `Error::LeakedHandles`.
-                    let bound = self.config.shutdown_timeout + Duration::from_millis(50);
-                    let _ = select(workers_fut, Timer::after(bound)).await;
-                    mapped
-                }
-            }
-        };
 
-        drop(workers);
+                let mut all_done = true;
+                for slot in workers.iter_mut() {
+                    if let Some(worker) = slot.as_mut() {
+                        if worker.as_mut().poll(cx).is_ready() {
+                            *slot = None;
+                        } else {
+                            all_done = false;
+                        }
+                    }
+                }
+
+                if all_done {
+                    let reason = stop_reason.unwrap_or_else(|| {
+                        if self.net.is_active() {
+                            StopReason::UserSignal
+                        } else {
+                            StopReason::RadioDraining
+                        }
+                    });
+                    return Poll::Ready(reason);
+                }
+
+                if let Some(timer) = shutdown_timer.as_mut()
+                    && Pin::new(timer).poll(cx).is_ready()
+                {
+                    return Poll::Ready(stop_reason.unwrap_or(StopReason::UserSignal));
+                }
+
+                Poll::Pending
+            })
+            .await
+        };
 
         match stop_reason {
             StopReason::UserSignal => Ok(()),

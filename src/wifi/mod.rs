@@ -332,6 +332,23 @@ impl WifiSession {
         self.net().ip_config_mode()
     }
 
+    /// Dynamically update the Wi-Fi modem power-saving mode at runtime.
+    pub async fn set_power_save(&mut self, mode: PowerSaveMode) -> Result<()> {
+        let net = self.net();
+        let lease = net.lease()?;
+        let ctrl_mutex = lease.slot().controller.as_ref().ok_or(Error::RadioStopped)?;
+        let mut controller = match select(ctrl_mutex.lock(), net.wait_draining()).await {
+            Either::First(guard) => guard,
+            Either::Second(()) => return Err(Error::RadioStopped),
+        };
+        controller
+            .set_power_saving(mode.into_esp())
+            .map_err(|err| {
+                log::warn!("failed to set Wi-Fi power saving mode: {:?}", err);
+                Error::WifiConnectFailed
+            })
+    }
+
     /// Scan nearby 2.4 GHz Wi-Fi access points, returning up to `max_aps` entries.
     pub async fn scan(&mut self, max_aps: usize) -> Result<Vec<AccessPointInfo>> {
         let net = self.net();
@@ -369,6 +386,7 @@ impl WifiSession {
         let lease = net.lease()?;
         let slot = lease.slot();
         slot.want_connected.store(false, Ordering::Release);
+        slot.dns_cache_clear();
         let ctrl_mutex = slot.controller.as_ref().ok_or(Error::RadioStopped)?;
 
         let mut controller = match select(ctrl_mutex.lock(), net.wait_draining()).await {
@@ -384,6 +402,7 @@ impl WifiSession {
         }
 
         let ip_config = slot.ip_config();
+        slot.dns_cache_clear();
         // Reset DHCPv4 lease before connecting (or re-apply static IPv4) so `wait_config_up()`
         // cannot observe stale DHCP state.
         lease.stack().set_config_v4(ip_config.into_embassy_v4());
@@ -407,8 +426,8 @@ impl WifiSession {
             })?;
 
         let connect_deadline = embassy_time::Instant::now() + slot.config.connect_timeout;
-        let mut transient_retries = 0u8;
-        const MAX_TRANSIENT_RETRIES: u8 = 3;
+        const RETRY_DELAYS_MS: [u64; 3] = [150, 350, 700];
+        let mut transient_retries = 0usize;
         loop {
             match select3(
                 controller.connect_async(),
@@ -423,28 +442,29 @@ impl WifiSession {
                         matches!(err, esp_radio::wifi::WifiError::Disconnected(_));
                     let remaining =
                         connect_deadline.saturating_duration_since(embassy_time::Instant::now());
-                    if is_disconnected
-                        && transient_retries < MAX_TRANSIENT_RETRIES
-                        && remaining > Duration::from_millis(1200)
-                    {
-                        transient_retries += 1;
-                        log::warn!(
-                            "wifi connect_async transient disconnect (retry {}/{}): {:?}",
-                            transient_retries,
-                            MAX_TRANSIENT_RETRIES,
-                            err
-                        );
-                        match select3(
-                            Timer::after(Duration::from_millis(700)),
-                            net.wait_draining(),
-                            Timer::at(connect_deadline),
-                        )
-                        .await
-                        {
-                            Either3::First(()) => continue,
-                            Either3::Second(()) => return Err(Error::RadioStopped),
-                            Either3::Third(()) => {
-                                return Err(Error::WifiConnectFailed);
+                    if is_disconnected && transient_retries < RETRY_DELAYS_MS.len() {
+                        let delay_ms = RETRY_DELAYS_MS[transient_retries];
+                        if remaining > Duration::from_millis(delay_ms + 500) {
+                            transient_retries += 1;
+                            log::warn!(
+                                "wifi connect_async transient disconnect (retry {}/{} after {} ms): {:?}",
+                                transient_retries,
+                                RETRY_DELAYS_MS.len(),
+                                delay_ms,
+                                err
+                            );
+                            match select3(
+                                Timer::after(Duration::from_millis(delay_ms)),
+                                net.wait_draining(),
+                                Timer::at(connect_deadline),
+                            )
+                            .await
+                            {
+                                Either3::First(()) => continue,
+                                Either3::Second(()) => return Err(Error::RadioStopped),
+                                Either3::Third(()) => {
+                                    return Err(Error::WifiConnectFailed);
+                                }
                             }
                         }
                     }
@@ -480,6 +500,7 @@ impl WifiSession {
                 {
                     Either3::First(()) => {
                         slot.want_connected.store(true, Ordering::Release);
+                        slot.reconnect_waker.wake();
                         Ok(())
                     }
                     Either3::Second(()) => Err(Error::RadioStopped),
@@ -517,6 +538,7 @@ impl WifiSession {
                 {
                     Either3::First(()) => {
                         slot.want_connected.store(true, Ordering::Release);
+                        slot.reconnect_waker.wake();
                         Ok(())
                     }
                     Either3::Second(()) => Err(Error::RadioStopped),
@@ -548,6 +570,7 @@ impl WifiSession {
         let lease = net.lease()?;
         let slot = lease.slot();
         slot.want_connected.store(false, Ordering::Release);
+        slot.dns_cache_clear();
         let ctrl_mutex = slot.controller.as_ref().ok_or(Error::RadioStopped)?;
         let mut controller = match select(ctrl_mutex.lock(), net.wait_draining()).await {
             Either::First(guard) => guard,

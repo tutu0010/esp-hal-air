@@ -1,4 +1,5 @@
 #![no_std]
+#![recursion_limit = "256"]
 #![deny(
     clippy::mem_forget,
     reason = "mem::forget is not safe with esp-hal types holding DMA/radio buffers."
@@ -39,6 +40,6 @@ pub use overlay::RadioMode;
 pub use radio_heap::RadioHeapStats;
 pub use static_cell::{self, ConstStaticCell, StaticCell};
 pub use system::{
-    Board, Core1, Core1Guard, Core1Stack, MemoryStats, Radio, RadioConfig, init,
+    Board, Core1, Core1Guard, Core1Stack, CpuClock, MemoryStats, Radio, RadioConfig, init,
     init_with_peripherals, memory_stats,
 };

@@ -12,10 +12,11 @@ use core::sync::atomic::AtomicUsize;
 use core::{
     cell::{RefCell, UnsafeCell},
     future::poll_fn,
-    marker::PhantomData,
+    marker::{PhantomData, PhantomPinned},
     mem::ManuallyDrop,
+    pin::Pin,
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
-    task::{Poll, Waker},
+    task::{Context, Poll, Waker},
 };
 
 use embassy_futures::select::{Either, Either3, select, select3};
@@ -25,9 +26,9 @@ use embassy_sync::{
     blocking_mutex::{Mutex as BlockingMutex, raw::CriticalSectionRawMutex},
     mutex::Mutex as AsyncMutex,
     signal::Signal,
-    waitqueue::{AtomicWaker, MultiWakerRegistration},
+    waitqueue::AtomicWaker,
 };
-#[cfg(feature = "ble")]
+#[cfg(any(feature = "wifi", feature = "ble"))]
 use embassy_time::Instant;
 use embassy_time::{Duration, Timer};
 use esp_hal::system::Cpu;
@@ -91,9 +92,22 @@ static SUPERVISOR_WAKER: AtomicWaker = AtomicWaker::new();
 /// Wakes `radio_supervisor` when the active lease count drops to zero.
 static LEASE_ZERO_WAKER: AtomicWaker = AtomicWaker::new();
 
-/// Wakes all tasks awaiting an active `Net` or BLE handle when entering [`RadioMode::Draining`].
-static DRAIN_WAKERS: BlockingMutex<CriticalSectionRawMutex, RefCell<MultiWakerRegistration<32>>> =
-    BlockingMutex::new(RefCell::new(MultiWakerRegistration::new()));
+struct DrainNode {
+    waker: UnsafeCell<Option<Waker>>,
+    waker_data: AtomicUsize,
+    waker_vtable: AtomicUsize,
+    next: *mut DrainNode,
+    prev: *mut DrainNode,
+    linked: AtomicBool,
+}
+
+struct DrainListHead(*mut DrainNode);
+// SAFETY: Accessed exclusively inside `DRAIN_LIST` critical section on Core 0.
+unsafe impl Send for DrainListHead {}
+
+/// Intrusive waiter list for tasks awaiting an active `Net` or BLE handle drain (unbounded capacity).
+static DRAIN_LIST: BlockingMutex<CriticalSectionRawMutex, RefCell<DrainListHead>> =
+    BlockingMutex::new(RefCell::new(DrainListHead(core::ptr::null_mut())));
 
 /// Serializes lifecycle RPCs (`start_*`, `stop_*`, `reclaim`).
 static OP_MUTEX: AsyncMutex<CriticalSectionRawMutex, ()> = AsyncMutex::new(());
@@ -121,11 +135,12 @@ static PHY_CAL_BACKUP: PhyCalCell =
     PhyCalCell(UnsafeCell::new([0u8; esp_phy::PHY_CALIBRATION_DATA_LENGTH]));
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 enum SupervisorCmd {
     #[cfg(feature = "wifi")]
     StartWifi(crate::wifi::WifiConfig),
     #[cfg(feature = "wifi")]
-    StartAp(alloc::boxed::Box<crate::wifi::ApConfig>),
+    StartAp(crate::wifi::ApConfig),
     #[cfg(feature = "ble")]
     StartBle(crate::ble::BleConfig),
     Stop {
@@ -135,22 +150,20 @@ enum SupervisorCmd {
 
 // --- Layer 1: Single polymorphic #[repr(C)] union RadioOverlay ---
 
-#[cfg(feature = "wifi")]
-const fn parse_usize(s: &str) -> usize {
+#[cfg(any(feature = "wifi", feature = "ble"))]
+const fn parse_usize_min(s: &str, min: usize, name: &str) -> usize {
     let bytes = s.as_bytes();
-    assert!(!bytes.is_empty(), "ESP_HAL_AIR_WIFI_SOCKETS cannot be empty");
+    assert!(!bytes.is_empty(), "compile-time config env var cannot be empty");
     let mut i = 0;
     let mut val = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
-        assert!(
-            b >= b'0' && b <= b'9',
-            "invalid digit in ESP_HAL_AIR_WIFI_SOCKETS"
-        );
+        assert!(b >= b'0' && b <= b'9', "invalid digit in compile-time config");
         val = val * 10 + (b - b'0') as usize;
         i += 1;
     }
-    assert!(val >= 2, "ESP_HAL_AIR_WIFI_SOCKETS must be at least 2");
+    let _ = name;
+    assert!(val >= min, "compile-time config below minimum");
     val
 }
 
@@ -159,7 +172,86 @@ const fn parse_usize(s: &str) -> usize {
 /// Includes 1 slot reserved for DNS and 1 slot reserved for DHCPv4 when DHCP is active.
 /// Tunable at compile time via the `ESP_HAL_AIR_WIFI_SOCKETS` environment variable.
 #[cfg(feature = "wifi")]
-pub const WIFI_SOCKETS: usize = parse_usize(env!("ESP_HAL_AIR_WIFI_SOCKETS"));
+pub const WIFI_SOCKETS: usize =
+    parse_usize_min(env!("ESP_HAL_AIR_WIFI_SOCKETS"), 2, "ESP_HAL_AIR_WIFI_SOCKETS");
+
+#[cfg(feature = "wifi")]
+const DNS_CACHE_CAP: usize = 4;
+#[cfg(feature = "wifi")]
+const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+
+#[cfg(feature = "wifi")]
+#[derive(Clone)]
+struct DnsCacheEntry {
+    host: heapless::String<64>,
+    ip: core::net::Ipv4Addr,
+    expires_at: Instant,
+}
+
+#[cfg(feature = "wifi")]
+pub(crate) struct DnsCache {
+    entries: heapless::Vec<DnsCacheEntry, DNS_CACHE_CAP>,
+}
+
+#[cfg(feature = "wifi")]
+impl DnsCache {
+    const fn new() -> Self {
+        Self {
+            entries: heapless::Vec::new(),
+        }
+    }
+
+    fn get(&self, host: &str, now: Instant) -> Option<core::net::Ipv4Addr> {
+        for entry in &self.entries {
+            if entry.host.as_str().eq_ignore_ascii_case(host) && now < entry.expires_at {
+                return Some(entry.ip);
+            }
+        }
+        None
+    }
+
+    fn put(&mut self, host: &str, ip: core::net::Ipv4Addr, now: Instant) {
+        if host.len() > 64 {
+            return;
+        }
+        let expires_at = now + DNS_CACHE_TTL;
+        for entry in &mut self.entries {
+            if entry.host.as_str().eq_ignore_ascii_case(host) {
+                entry.ip = ip;
+                entry.expires_at = expires_at;
+                return;
+            }
+        }
+        let mut h = heapless::String::new();
+        if h.push_str(host).is_err() {
+            return;
+        }
+        let new_entry = DnsCacheEntry {
+            host: h,
+            ip,
+            expires_at,
+        };
+        if self.entries.push(new_entry.clone()).is_ok() {
+            return;
+        }
+        // Evict an expired entry first, or the entry with the earliest expiration.
+        let mut victim = 0usize;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if now >= entry.expires_at {
+                victim = idx;
+                break;
+            }
+            if entry.expires_at < self.entries[victim].expires_at {
+                victim = idx;
+            }
+        }
+        self.entries[victim] = new_entry;
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
 
 #[cfg(feature = "wifi")]
 pub(crate) struct WifiSlot {
@@ -169,8 +261,10 @@ pub(crate) struct WifiSlot {
     >,
     pub(crate) stack: Option<embassy_net::Stack<'static>>,
     pub(crate) want_connected: AtomicBool,
+    pub(crate) reconnect_waker: AtomicWaker,
     pub(crate) config: crate::wifi::WifiConfig,
     pub(crate) ip_config: BlockingMutex<CriticalSectionRawMutex, RefCell<crate::wifi::IpConfig>>,
+    pub(crate) dns_cache: BlockingMutex<CriticalSectionRawMutex, RefCell<DnsCache>>,
     pub(crate) active_sockets: AtomicUsize,
     pub(crate) extra_reserved_sockets: usize,
     pub(crate) is_ap: bool,
@@ -185,6 +279,20 @@ impl WifiSlot {
 
     pub(crate) fn set_ip_config(&self, ip_config: crate::wifi::IpConfig) {
         self.ip_config.lock(|c| *c.borrow_mut() = ip_config);
+    }
+
+    pub(crate) fn dns_cache_get(&self, host: &str) -> Option<core::net::Ipv4Addr> {
+        let now = Instant::now();
+        self.dns_cache.lock(|c| c.borrow().get(host, now))
+    }
+
+    pub(crate) fn dns_cache_put(&self, host: &str, ip: core::net::Ipv4Addr) {
+        let now = Instant::now();
+        self.dns_cache.lock(|c| c.borrow_mut().put(host, ip, now));
+    }
+
+    pub(crate) fn dns_cache_clear(&self) {
+        self.dns_cache.lock(|c| c.borrow_mut().clear());
     }
 
     pub(crate) fn reserved_sockets(&self) -> usize {
@@ -221,15 +329,21 @@ impl WifiSlot {
 }
 
 #[cfg(feature = "ble")]
-pub(crate) const BLE_CONNS: usize = 2;
+pub(crate) const BLE_CONNS: usize =
+    parse_usize_min(env!("ESP_HAL_AIR_BLE_CONNS"), 1, "ESP_HAL_AIR_BLE_CONNS");
 #[cfg(feature = "ble")]
-pub(crate) const BLE_CHANNELS: usize = 2;
+pub(crate) const BLE_CHANNELS: usize =
+    parse_usize_min(env!("ESP_HAL_AIR_BLE_CHANNELS"), 1, "ESP_HAL_AIR_BLE_CHANNELS");
 #[cfg(feature = "ble")]
 pub(crate) const BLE_ADV_SETS: usize = 1;
 #[cfg(feature = "ble")]
 pub(crate) const BLE_HCI_SLOTS: usize = 10;
 #[cfg(feature = "ble")]
-pub(crate) const BLE_SCAN_QUEUE_CAP: usize = 12;
+pub(crate) const BLE_SCAN_QUEUE_CAP: usize = parse_usize_min(
+    env!("ESP_HAL_AIR_BLE_SCAN_QUEUE_CAP"),
+    1,
+    "ESP_HAL_AIR_BLE_SCAN_QUEUE_CAP",
+);
 
 #[cfg(feature = "ble")]
 pub(crate) type BleController = bt_hci::controller::ExternalController<
@@ -345,11 +459,33 @@ fn bump_epoch() -> u32 {
 }
 
 fn wake_drain_waiters() {
-    DRAIN_WAKERS.lock(|w| w.borrow_mut().wake());
-}
-
-fn register_drain_waker(waker: &Waker) {
-    DRAIN_WAKERS.lock(|w| w.borrow_mut().register(waker));
+    loop {
+        let waker = DRAIN_LIST.lock(|cell| {
+            let head = &mut cell.borrow_mut().0;
+            let node = *head;
+            if node.is_null() {
+                return None;
+            }
+            // SAFETY: `node` is pinned in an active `DrainWaitFuture` and linked in `DRAIN_LIST`.
+            unsafe {
+                let next = (*node).next;
+                *head = next;
+                if !next.is_null() {
+                    (*next).prev = core::ptr::null_mut();
+                }
+                (*node).next = core::ptr::null_mut();
+                (*node).prev = core::ptr::null_mut();
+                (*node).waker_data.store(0, Ordering::Relaxed);
+                (*node).waker_vtable.store(0, Ordering::Relaxed);
+                (*node).linked.store(false, Ordering::Release);
+                (*(*node).waker.get()).take()
+            }
+        });
+        match waker {
+            Some(w) => w.wake(),
+            None => break,
+        }
+    }
 }
 
 fn transition_to_draining_if_active() {
@@ -532,20 +668,122 @@ pub(crate) fn is_epoch_active_in(expected_epoch: u32, required_mode: RadioMode) 
     radio_mode() == required_mode && radio_epoch() == expected_epoch
 }
 
-/// Resolves as soon as `expected_epoch` is no longer active in `required_mode` (draining or stopped).
-pub(crate) async fn wait_epoch_draining(expected_epoch: u32, required_mode: RadioMode) {
-    poll_fn(|cx| {
-        if !is_epoch_active_in(expected_epoch, required_mode) {
+struct DrainWaitFuture {
+    expected_epoch: u32,
+    required_mode: RadioMode,
+    node: DrainNode,
+    _pin: PhantomPinned,
+}
+
+impl DrainWaitFuture {
+    fn new(expected_epoch: u32, required_mode: RadioMode) -> Self {
+        Self {
+            expected_epoch,
+            required_mode,
+            node: DrainNode {
+                waker: UnsafeCell::new(None),
+                waker_data: AtomicUsize::new(0),
+                waker_vtable: AtomicUsize::new(0),
+                next: core::ptr::null_mut(),
+                prev: core::ptr::null_mut(),
+                linked: AtomicBool::new(false),
+            },
+            _pin: PhantomPinned,
+        }
+    }
+}
+
+impl core::future::Future for DrainWaitFuture {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if !is_epoch_active_in(self.expected_epoch, self.required_mode) {
             return Poll::Ready(());
         }
-        register_drain_waker(cx.waker());
-        if !is_epoch_active_in(expected_epoch, required_mode) {
-            Poll::Ready(())
-        } else {
-            Poll::Pending
+        // SAFETY: `DrainWaitFuture` is pinned and we never move `self` or `self.node`.
+        let this = unsafe { self.get_unchecked_mut() };
+
+        let cx_data = cx.waker().data() as usize;
+        let cx_vtable = cx.waker().vtable() as *const _ as usize;
+
+        // Fast path: already linked and waker identity is unchanged — avoid critical section
+        // without touching `UnsafeCell` outside `DRAIN_LIST`.
+        if this.node.linked.load(Ordering::Acquire)
+            && this.node.waker_data.load(Ordering::Relaxed) == cx_data
+            && this.node.waker_vtable.load(Ordering::Relaxed) == cx_vtable
+        {
+            return Poll::Pending;
         }
-    })
-    .await;
+
+        let active = DRAIN_LIST.lock(|cell| {
+            if !is_epoch_active_in(this.expected_epoch, this.required_mode) {
+                return false;
+            }
+            // SAFETY: Inside `DRAIN_LIST` critical section we have exclusive access to `node` links & `waker`.
+            unsafe {
+                *this.node.waker.get() = Some(cx.waker().clone());
+                this.node.waker_data.store(cx_data, Ordering::Relaxed);
+                this.node.waker_vtable.store(cx_vtable, Ordering::Relaxed);
+                if !this.node.linked.load(Ordering::Relaxed) {
+                    let head = &mut cell.borrow_mut().0;
+                    let node_ptr: *mut DrainNode = &mut this.node;
+                    let old_head = *head;
+                    this.node.prev = core::ptr::null_mut();
+                    this.node.next = old_head;
+                    if !old_head.is_null() {
+                        (*old_head).prev = node_ptr;
+                    }
+                    *head = node_ptr;
+                    this.node.linked.store(true, Ordering::Release);
+                }
+            }
+            true
+        });
+
+        if active {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    }
+}
+
+impl Drop for DrainWaitFuture {
+    fn drop(&mut self) {
+        if !self.node.linked.load(Ordering::Acquire) {
+            return;
+        }
+        DRAIN_LIST.lock(|cell| {
+            if !self.node.linked.load(Ordering::Relaxed) {
+                return;
+            }
+            // SAFETY: `self.node` is currently linked in `DRAIN_LIST` under CS.
+            unsafe {
+                let head = &mut cell.borrow_mut().0;
+                let prev = self.node.prev;
+                let next = self.node.next;
+                if !prev.is_null() {
+                    (*prev).next = next;
+                } else {
+                    *head = next;
+                }
+                if !next.is_null() {
+                    (*next).prev = prev;
+                }
+                self.node.prev = core::ptr::null_mut();
+                self.node.next = core::ptr::null_mut();
+                self.node.waker_data.store(0, Ordering::Relaxed);
+                self.node.waker_vtable.store(0, Ordering::Relaxed);
+                self.node.linked.store(false, Ordering::Release);
+                *self.node.waker.get() = None;
+            }
+        });
+    }
+}
+
+/// Resolves as soon as `expected_epoch` is no longer active in `required_mode` (draining or stopped).
+pub(crate) async fn wait_epoch_draining(expected_epoch: u32, required_mode: RadioMode) {
+    DrainWaitFuture::new(expected_epoch, required_mode).await;
 }
 
 /// # Safety
@@ -653,7 +891,7 @@ pub(crate) async fn start_ap_mode(
     config.validate()?;
     let _op_guard = OP_MUTEX.lock().await;
     wait_supervisor_idle_inner(pre_drain_timeout).await?;
-    rpc_call(SupervisorCmd::StartAp(alloc::boxed::Box::new(config))).await?;
+    rpc_call(SupervisorCmd::StartAp(config)).await?;
     Ok(radio_epoch())
 }
 
@@ -727,11 +965,36 @@ fn restore_phy_cal(has_phy_cal: bool) {
     }
 }
 
+#[cfg(any(feature = "wifi", feature = "ble"))]
+async fn reset_radio_heap_with_backoff(mode_name: &str) {
+    // Fast path: if all Zone B allocations are already freed, reset immediately (0 ms).
+    if radio_heap::reset_if_empty().is_ok() {
+        return;
+    }
+    // Otherwise yield briefly so `esp-rtos` can reap any self-deleting radio threads.
+    const BACKOFF_MS: [u64; 4] = [1, 1, 1, 2]; // up to 5 ms total
+    let mut last_live = 0usize;
+    for delay_ms in BACKOFF_MS {
+        Timer::after_millis(delay_ms).await;
+        match radio_heap::reset_if_empty() {
+            Ok(()) => return,
+            Err(live) => last_live = live,
+        }
+    }
+    log::warn!(
+        "Zone B radio heap not reset after {} stop: {} live alloc(s)",
+        mode_name,
+        last_live
+    );
+}
+
 #[cfg(feature = "wifi")]
 async fn auto_reconnect_loop(
     enabled: bool,
     connect_timeout: Duration,
+    stack: embassy_net::Stack<'static>,
     want_connected: &AtomicBool,
+    reconnect_waker: &AtomicWaker,
     controller: &Option<
         AsyncMutex<CriticalSectionRawMutex, esp_radio::wifi::WifiController<'static>>,
     >,
@@ -740,20 +1003,65 @@ async fn auto_reconnect_loop(
         core::future::pending().await
     }
     loop {
-        Timer::after(Duration::from_secs(2)).await;
-        if want_connected.load(Ordering::Acquire)
-            && let Some(ctrl_mutex) = controller.as_ref()
-            && let Ok(mut ctrl) = ctrl_mutex.try_lock()
-            && !ctrl.is_connected()
-        {
-            let _ = select(ctrl.connect_async(), Timer::after(connect_timeout)).await;
+        // 1. Wait until `want_connected` is armed (zero wakeups when disconnected/idle).
+        poll_fn(|cx| {
+            if want_connected.load(Ordering::Acquire) {
+                Poll::Ready(())
+            } else {
+                reconnect_waker.register(cx.waker());
+                if want_connected.load(Ordering::Acquire) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }
+        })
+        .await;
+
+        // 2. If link is up, suspend event-driven until link drops (zero timer polling).
+        if stack.is_link_up() {
+            stack.wait_link_down().await;
         }
+
+        if !want_connected.load(Ordering::Acquire) {
+            continue;
+        }
+
+        // 3. Reconnect if controller is disconnected.
+        if let Some(ctrl_mutex) = controller.as_ref() {
+            let mut ctrl = ctrl_mutex.lock().await;
+            if want_connected.load(Ordering::Acquire) {
+                if ctrl.is_connected() {
+                    drop(ctrl);
+                    let _ = select(stack.wait_link_up(), Timer::after(Duration::from_millis(500)))
+                        .await;
+                    continue;
+                }
+                let res = select(ctrl.connect_async(), Timer::after(connect_timeout)).await;
+                drop(ctrl);
+                if matches!(res, Either::First(Ok(_))) {
+                    let _ = select(stack.wait_link_up(), Timer::after(Duration::from_millis(500)))
+                        .await;
+                    continue;
+                }
+            }
+        }
+
+        Timer::after(Duration::from_millis(500)).await;
     }
 }
 
 #[cfg(feature = "wifi")]
-async fn run_wifi_session(req_id: u32, config: crate::wifi::WifiConfig, has_phy_cal: &mut bool) {
-    restore_phy_cal(*has_phy_cal);
+#[inline(never)]
+fn init_wifi_slot(
+    config: crate::wifi::WifiConfig,
+    has_phy_cal: bool,
+) -> Result<(
+    &'static WifiSlot,
+    embassy_net::Stack<'static>,
+    embassy_net::Runner<'static, esp_radio::wifi::Interface<'static>>,
+)> {
+    restore_phy_cal(has_phy_cal);
 
     let mut ctrl_cfg = esp_radio::wifi::ControllerConfig::default()
         .with_country_info(esp_radio::wifi::CountryInfo::from(config.country_code));
@@ -768,8 +1076,7 @@ async fn run_wifi_session(req_id: u32, config: crate::wifi::WifiConfig, has_phy_
         Err(err) => {
             log::error!("esp_radio::wifi::new failed: {:?}", err);
             let _ = radio_heap::reset_if_empty();
-            signal_reply(req_id, Err(Error::InitFailed));
-            return;
+            return Err(Error::InitFailed);
         }
     };
 
@@ -779,7 +1086,6 @@ async fn run_wifi_session(req_id: u32, config: crate::wifi::WifiConfig, has_phy_
 
     let rng = esp_hal::rng::Rng::new();
     let seed = (rng.random() as u64) | ((rng.random() as u64) << 32);
-
     let sta_mac = interfaces.station.mac_address();
 
     // SAFETY: `radio_supervisor` exclusively owns `RADIO_OVERLAY` while `mode == Off`.
@@ -790,8 +1096,10 @@ async fn run_wifi_session(req_id: u32, config: crate::wifi::WifiConfig, has_phy_
             controller: None,
             stack: None,
             want_connected: AtomicBool::new(false),
+            reconnect_waker: AtomicWaker::new(),
             config,
             ip_config: BlockingMutex::new(RefCell::new(config.ip_config)),
+            dns_cache: BlockingMutex::new(RefCell::new(DnsCache::new())),
             active_sockets: AtomicUsize::new(0),
             extra_reserved_sockets: 0,
             is_ap: false,
@@ -800,7 +1108,7 @@ async fn run_wifi_session(req_id: u32, config: crate::wifi::WifiConfig, has_phy_
         &mut *overlay.wifi
     };
 
-    let (stack, mut runner) = embassy_net::new(
+    let (stack, runner) = embassy_net::new(
         interfaces.station,
         config.ip_config.into_embassy_config(),
         &mut slot.resources,
@@ -808,6 +1116,25 @@ async fn run_wifi_session(req_id: u32, config: crate::wifi::WifiConfig, has_phy_
     );
     slot.controller = Some(AsyncMutex::new(controller));
     slot.stack = Some(stack);
+    // SAFETY: `slot` is pinned in `RADIO_OVERLAY.wifi` and only shared fields (`want_connected`,
+    // `reconnect_waker`, `controller`) are accessed via `&WifiSlot`.
+    let slot_ref = unsafe { &(&*RADIO_OVERLAY.0.get()).wifi };
+    Ok((slot_ref, stack, runner))
+}
+
+#[cfg(feature = "wifi")]
+async fn run_wifi_session(req_id: u32, config: crate::wifi::WifiConfig, has_phy_cal: &mut bool) {
+    let auto_reconnect = config.auto_reconnect;
+    let connect_timeout = config.connect_timeout;
+    let mut drain_timeout = config.drain_timeout;
+
+    let (slot, stack, mut runner) = match init_wifi_slot(config, *has_phy_cal) {
+        Ok(res) => res,
+        Err(err) => {
+            signal_reply(req_id, Err(err));
+            return;
+        }
+    };
 
     let _epoch = bump_epoch();
     RADIO_STATE.store(pack_state(RadioMode::Wifi, 0), Ordering::Release);
@@ -815,7 +1142,6 @@ async fn run_wifi_session(req_id: u32, config: crate::wifi::WifiConfig, has_phy_
 
     // Phase A: Run network stack until Stop command or synchronous Drop (`FORCE_TEARDOWN`).
     let mut stop_reply_id: Option<u32> = None;
-    let mut drain_timeout = config.drain_timeout;
 
     loop {
         match select4(
@@ -823,9 +1149,11 @@ async fn run_wifi_session(req_id: u32, config: crate::wifi::WifiConfig, has_phy_
             CMD_SIGNAL.wait(),
             wait_force_teardown(),
             auto_reconnect_loop(
-                config.auto_reconnect,
-                config.connect_timeout,
+                auto_reconnect,
+                connect_timeout,
+                stack,
                 &slot.want_connected,
+                &slot.reconnect_waker,
                 &slot.controller,
             ),
         )
@@ -858,13 +1186,19 @@ async fn run_wifi_session(req_id: u32, config: crate::wifi::WifiConfig, has_phy_
 }
 
 #[cfg(feature = "wifi")]
-async fn run_ap_session(req_id: u32, config: crate::wifi::ApConfig, has_phy_cal: &mut bool) {
-    if let Err(err) = config.validate() {
-        signal_reply(req_id, Err(err));
-        return;
-    }
-
-    restore_phy_cal(*has_phy_cal);
+#[inline(never)]
+#[allow(clippy::type_complexity)]
+fn init_ap_slot(
+    config: &crate::wifi::ApConfig,
+    has_phy_cal: bool,
+) -> Result<(
+    embassy_net::Stack<'static>,
+    embassy_net::Runner<'static, esp_radio::wifi::Interface<'static>>,
+    core::net::Ipv4Addr,
+    u8,
+)> {
+    config.validate()?;
+    restore_phy_cal(has_phy_cal);
 
     let ctrl_cfg = esp_radio::wifi::ControllerConfig::default()
         .with_country_info(esp_radio::wifi::CountryInfo::from(config.country_code))
@@ -879,8 +1213,7 @@ async fn run_ap_session(req_id: u32, config: crate::wifi::ApConfig, has_phy_cal:
         Err(err) => {
             log::error!("esp_radio::wifi::new (SoftAP) failed: {:?}", err);
             let _ = radio_heap::reset_if_empty();
-            signal_reply(req_id, Err(Error::SoftApFailed));
-            return;
+            return Err(Error::SoftApFailed);
         }
     };
 
@@ -894,7 +1227,6 @@ async fn run_ap_session(req_id: u32, config: crate::wifi::ApConfig, has_phy_cal:
     let extra_reserved = config.extra_reserved_sockets();
     let static_ip_cfg = config.ip_config;
     let ap_ip = static_ip_cfg.address.address();
-    #[cfg_attr(not(feature = "dhcp-server"), allow(unused_variables))]
     let prefix_len = static_ip_cfg.address.prefix_len();
     let slot_sta_cfg = crate::wifi::WifiConfig {
         country_code: config.country_code,
@@ -912,10 +1244,12 @@ async fn run_ap_session(req_id: u32, config: crate::wifi::ApConfig, has_phy_cal:
             controller: None,
             stack: None,
             want_connected: AtomicBool::new(false),
+            reconnect_waker: AtomicWaker::new(),
             config: slot_sta_cfg,
             ip_config: BlockingMutex::new(RefCell::new(crate::wifi::IpConfig::Static(
                 static_ip_cfg,
             ))),
+            dns_cache: BlockingMutex::new(RefCell::new(DnsCache::new())),
             active_sockets: AtomicUsize::new(0),
             extra_reserved_sockets: extra_reserved,
             is_ap: true,
@@ -924,7 +1258,7 @@ async fn run_ap_session(req_id: u32, config: crate::wifi::ApConfig, has_phy_cal:
         &mut *overlay.wifi
     };
 
-    let (stack, mut runner) = embassy_net::new(
+    let (stack, runner) = embassy_net::new(
         interfaces.access_point,
         embassy_net::Config::ipv4_static(static_ip_cfg.into_embassy()),
         &mut slot.resources,
@@ -932,6 +1266,33 @@ async fn run_ap_session(req_id: u32, config: crate::wifi::ApConfig, has_phy_cal:
     );
     slot.controller = Some(AsyncMutex::new(controller));
     slot.stack = Some(stack);
+    Ok((stack, runner, ap_ip, prefix_len))
+}
+
+#[cfg(feature = "wifi")]
+async fn run_ap_session(req_id: u32, config: crate::wifi::ApConfig, has_phy_cal: &mut bool) {
+    let (stack, mut runner, ap_ip, prefix_len) = match init_ap_slot(&config, *has_phy_cal) {
+        Ok(res) => res,
+        Err(err) => {
+            signal_reply(req_id, Err(err));
+            return;
+        }
+    };
+    #[cfg(feature = "dhcp-server")]
+    let crate::wifi::ApConfig {
+        mut drain_timeout,
+        dhcp_server: dhcp_cfg,
+        captive_dns: dns_cfg,
+        ..
+    } = config;
+    #[cfg(not(feature = "dhcp-server"))]
+    let crate::wifi::ApConfig {
+        mut drain_timeout,
+        captive_dns: dns_cfg,
+        ..
+    } = config;
+    #[cfg(not(feature = "dhcp-server"))]
+    let _ = prefix_len;
 
     let _epoch = bump_epoch();
     RADIO_STATE.store(pack_state(RadioMode::Wifi, 0), Ordering::Release);
@@ -939,11 +1300,6 @@ async fn run_ap_session(req_id: u32, config: crate::wifi::ApConfig, has_phy_cal:
 
     // Phase A: Run network stack + optional integrated DHCP/Captive-DNS services.
     let mut stop_reply_id: Option<u32> = None;
-    let mut drain_timeout = config.drain_timeout;
-
-    #[cfg(feature = "dhcp-server")]
-    let dhcp_cfg = config.dhcp_server;
-    let dns_cfg = config.captive_dns;
 
     let dhcp_fut = async {
         #[cfg(feature = "dhcp-server")]
@@ -1081,15 +1437,7 @@ async fn finish_wifi_session(
 
     snapshot_phy_cal(has_phy_cal);
 
-    // Yield briefly so `esp-rtos` can reap any self-deleting radio threads before Zone B reset.
-    Timer::after_millis(2).await;
-
-    if let Err(live) = radio_heap::reset_if_empty() {
-        log::warn!(
-            "Zone B radio heap not reset after Wi-Fi stop: {} live alloc(s)",
-            live
-        );
-    }
+    reset_radio_heap_with_backoff("Wi-Fi").await;
 
     bump_epoch();
     FORCE_TEARDOWN.store(false, Ordering::Release);
@@ -1159,8 +1507,26 @@ async fn wait_ble_drain(
 }
 
 #[cfg(feature = "ble")]
-async fn run_ble_session(req_id: u32, config: crate::ble::BleConfig, has_phy_cal: &mut bool) {
-    restore_phy_cal(*has_phy_cal);
+#[inline(never)]
+fn drain_hci_rx() {
+    // Drain any unread HCI packets left in `esp-radio`'s static RX queue so Zone A `Box<[u8]>` buffers are freed.
+    let mut drain_buf = [0u8; 260];
+    while esp_radio::ble::have_hci_read_data() {
+        let _ = esp_radio::ble::read_hci(&mut drain_buf);
+    }
+}
+
+#[cfg(feature = "ble")]
+#[inline(never)]
+#[allow(clippy::type_complexity)]
+fn init_ble_slot(
+    config: crate::ble::BleConfig,
+    has_phy_cal: bool,
+) -> Result<(
+    &'static BleSlot,
+    trouble_host::prelude::Runner<'static, BleController, trouble_host::prelude::DefaultPacketPool>,
+)> {
+    restore_phy_cal(has_phy_cal);
 
     // SAFETY: `radio_supervisor` guarantees mutual exclusion via `RadioMode::Off` and `leases == 0`.
     let bt_peri = unsafe { esp_hal::peripherals::BT::steal() };
@@ -1172,8 +1538,7 @@ async fn run_ble_session(req_id: u32, config: crate::ble::BleConfig, has_phy_cal
         Err(err) => {
             log::error!("esp_radio::ble::BleConnector::new failed: {:?}", err);
             let _ = radio_heap::reset_if_empty();
-            signal_reply(req_id, Err(Error::InitFailed));
-            return;
+            return Err(Error::InitFailed);
         }
     };
 
@@ -1211,7 +1576,22 @@ async fn run_ble_session(req_id: u32, config: crate::ble::BleConfig, has_phy_cal
     slot.central = Some(AsyncMutex::new(BleCentralState {
         central: Some(host.central),
     }));
-    let mut runner = host.runner;
+    // SAFETY: `slot` is pinned in `RADIO_OVERLAY.ble` and only shared fields (`scan_active`,
+    // `scan_reports`) are accessed via `&BleSlot`.
+    let slot_ref = unsafe { &(&*RADIO_OVERLAY.0.get()).ble };
+    Ok((slot_ref, host.runner))
+}
+
+#[cfg(feature = "ble")]
+async fn run_ble_session(req_id: u32, config: crate::ble::BleConfig, has_phy_cal: &mut bool) {
+    let mut drain_timeout = config.drain_timeout;
+    let (slot, mut runner) = match init_ble_slot(config, *has_phy_cal) {
+        Ok(res) => res,
+        Err(err) => {
+            signal_reply(req_id, Err(err));
+            return;
+        }
+    };
     let event_handler = BleHostEventHandler {
         scan_active: &slot.scan_active,
         scan_reports: &slot.scan_reports,
@@ -1223,7 +1603,6 @@ async fn run_ble_session(req_id: u32, config: crate::ble::BleConfig, has_phy_cal
 
     // Phase A: Drive `trouble_host::Runner` until Stop command, synchronous Drop, or runner exit.
     let mut stop_reply_id: Option<u32> = None;
-    let mut drain_timeout = config.drain_timeout;
     let mut runner_alive = true;
 
     loop {
@@ -1277,7 +1656,7 @@ async fn run_ble_session(req_id: u32, config: crate::ble::BleConfig, has_phy_cal
     }
 
     while radio_leases() > 0 {
-        if runner_alive {
+        let (cmd_id, cmd) = if runner_alive {
             match select3(
                 runner.run_with_handler(&event_handler),
                 wait_leases_zero(),
@@ -1287,52 +1666,36 @@ async fn run_ble_session(req_id: u32, config: crate::ble::BleConfig, has_phy_cal
             {
                 Either3::First(_) => {
                     runner_alive = false;
+                    continue;
                 }
                 Either3::Second(()) => break,
-                Either3::Third((cmd_id, cmd)) => match cmd {
-                    SupervisorCmd::Stop { drain_timeout: t } => {
-                        let timed_out =
-                            wait_ble_drain(&mut runner, &event_handler, &mut runner_alive, t).await;
-                        let leaked = radio_leases();
-                        if !timed_out || leaked == 0 {
-                            stop_reply_id = Some(cmd_id);
-                            break;
-                        }
-                        signal_reply(cmd_id, Err(Error::LeakedHandles(leaked)));
-                    }
-                    #[cfg(feature = "wifi")]
-                    SupervisorCmd::StartWifi(_) | SupervisorCmd::StartAp(_) => {
-                        signal_reply(cmd_id, Err(Error::LeakedHandles(radio_leases())));
-                    }
-                    #[cfg(feature = "ble")]
-                    SupervisorCmd::StartBle(_) => {
-                        signal_reply(cmd_id, Err(Error::LeakedHandles(radio_leases())));
-                    }
-                },
+                Either3::Third(cmd) => cmd,
             }
         } else {
             match select(wait_leases_zero(), CMD_SIGNAL.wait()).await {
                 Either::First(()) => break,
-                Either::Second((cmd_id, cmd)) => match cmd {
-                    SupervisorCmd::Stop { drain_timeout: t } => {
-                        let timed_out =
-                            wait_ble_drain(&mut runner, &event_handler, &mut runner_alive, t).await;
-                        let leaked = radio_leases();
-                        if !timed_out || leaked == 0 {
-                            stop_reply_id = Some(cmd_id);
-                            break;
-                        }
-                        signal_reply(cmd_id, Err(Error::LeakedHandles(leaked)));
-                    }
-                    #[cfg(feature = "wifi")]
-                    SupervisorCmd::StartWifi(_) | SupervisorCmd::StartAp(_) => {
-                        signal_reply(cmd_id, Err(Error::LeakedHandles(radio_leases())));
-                    }
-                    #[cfg(feature = "ble")]
-                    SupervisorCmd::StartBle(_) => {
-                        signal_reply(cmd_id, Err(Error::LeakedHandles(radio_leases())));
-                    }
-                },
+                Either::Second(cmd) => cmd,
+            }
+        };
+
+        match cmd {
+            SupervisorCmd::Stop { drain_timeout: t } => {
+                let timed_out =
+                    wait_ble_drain(&mut runner, &event_handler, &mut runner_alive, t).await;
+                let leaked = radio_leases();
+                if !timed_out || leaked == 0 {
+                    stop_reply_id = Some(cmd_id);
+                    break;
+                }
+                signal_reply(cmd_id, Err(Error::LeakedHandles(leaked)));
+            }
+            #[cfg(feature = "wifi")]
+            SupervisorCmd::StartWifi(_) | SupervisorCmd::StartAp(_) => {
+                signal_reply(cmd_id, Err(Error::LeakedHandles(radio_leases())));
+            }
+            #[cfg(feature = "ble")]
+            SupervisorCmd::StartBle(_) => {
+                signal_reply(cmd_id, Err(Error::LeakedHandles(radio_leases())));
             }
         }
     }
@@ -1353,22 +1716,9 @@ async fn run_ble_session(req_id: u32, config: crate::ble::BleConfig, has_phy_cal
         overlay.uninit = ();
     }
 
-    // Drain any unread HCI packets left in `esp-radio`'s static RX queue so Zone A `Box<[u8]>` buffers are freed.
-    let mut drain_buf = [0u8; 260];
-    while esp_radio::ble::have_hci_read_data() {
-        let _ = esp_radio::ble::read_hci(&mut drain_buf);
-    }
-
+    drain_hci_rx();
     snapshot_phy_cal(has_phy_cal);
-
-    Timer::after_millis(2).await;
-
-    if let Err(live) = radio_heap::reset_if_empty() {
-        log::warn!(
-            "Zone B radio heap not reset after BLE stop: {} live alloc(s)",
-            live
-        );
-    }
+    reset_radio_heap_with_backoff("BLE").await;
 
     bump_epoch();
     FORCE_TEARDOWN.store(false, Ordering::Release);
@@ -1395,7 +1745,7 @@ pub(crate) async fn radio_supervisor() {
             }
             #[cfg(feature = "wifi")]
             SupervisorCmd::StartAp(config) => {
-                run_ap_session(req_id, *config, &mut has_phy_cal).await;
+                run_ap_session(req_id, config, &mut has_phy_cal).await;
             }
             #[cfg(feature = "ble")]
             SupervisorCmd::StartBle(config) => {

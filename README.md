@@ -40,7 +40,15 @@ Check out the `examples/` directory for `wifi_net`, `http_client`, `mqtt_client`
 
 > Note: `esp-radio` needs optimization even in debug builds. Add `[profile.dev.package.esp-radio] opt-level = 3` to your `Cargo.toml` if you aren't building with `--release`.
 
-## Current scope (v0.1.0)
+## What's new in v0.1.2
+
+v0.1.2 focuses on making the core runtime leaner and faster to run:
+
+- **Lower overhead & faster switches:** Wi-Fi auto-reconnect now waits on link-down events instead of polling every 2 seconds, handle drain cancellation uses an intrusive waiter list with no 32-task cap, and Zone B resets immediately on clean teardown instead of sleeping first.
+- **Tighter memory & heap hygiene:** HTTP `request_into()` now merges headers on the stack with zero per-request heap churn, `HttpClient` and `HttpServer` pack scratch buffers into contiguous slabs, Zone B enforces 8-byte alignment with in-place `realloc` shrinks and peak/failure stats, and `BleGattClient` caches characteristic properties and uses smaller stack buffers for small reads.
+- **Better tuning & power control:** Added `CpuClock` selection in `RadioConfig`, runtime `WifiSession::set_power_save(...)`, a small TTL DNS cache, ramped STA connect retries, MSS-aligned HTTP RX buffers (`2920 B`), and compile-time `ESP_HAL_AIR_BLE_*` sizing knobs alongside `ESP_HAL_AIR_WIFI_SOCKETS`.
+
+## Current scope (v0.1.2)
 
 - **Target**: ESP32 Original (`xtensa-esp32-none-elf`). Other ESP32 chips (S3, C3, C6, etc.) are planned next.
 - **No TLS in v1**: `https://` and `mqtts://` return `Error::TlsNotSupported`.
