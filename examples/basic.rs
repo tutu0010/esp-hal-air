@@ -30,7 +30,7 @@ fn log_stats(stage: &str) {
 async fn main(spawner: Spawner) -> ! {
     esp_println::logger::init_logger_from_env();
 
-    let (radio, _board, _core1) = esp_hal_air::init(spawner, RadioConfig::default())
+    let (radio, _board) = esp_hal_air::init(spawner, RadioConfig::default())
         .expect("failed to initialize esp-hal-air");
 
     log::info!("esp-hal-air initialized at 240 MHz!");

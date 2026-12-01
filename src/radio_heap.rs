@@ -31,11 +31,13 @@ use esp_alloc::{HeapRegion, MemoryCapability};
 use crate::system::RadioConfig;
 use crate::{Error, Result};
 
-/// Total bytes available in ESP32 `dram2_seg` (`#[esp_hal::ram(reclaimed)]`).
-pub(crate) const MAX_RECLAIMED_BYTES: usize = 98_768;
+/// Maximum reclaimable internal DRAM (`dram2_seg`, `#[esp_hal::ram(reclaimed)]`) on this chip.
+pub(crate) const MAX_RECLAIMED_BYTES: usize =
+    crate::chip::parse_usize(env!("ESP_HAL_AIR_MAX_RECLAIMED_BYTES"));
 
-/// Maximum primary internal DRAM heap buffer reserved in `dram_seg`.
-pub(crate) const MAX_PRIMARY_BYTES: usize = 48 * 1024;
+/// Maximum primary internal DRAM heap buffer reserved in `dram_seg` on this chip.
+pub(crate) const MAX_PRIMARY_BYTES: usize =
+    crate::chip::parse_usize(env!("ESP_HAL_AIR_MAX_PRIMARY_BYTES"));
 
 /// Minimum usable region size accepted by `esp-alloc`'s `linked_list_allocator`.
 pub(crate) const MIN_HEAP_REGION_BYTES: usize = 64;

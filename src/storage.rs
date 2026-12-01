@@ -1,12 +1,16 @@
 //! Optional non-volatile Wi-Fi credential persistence backed by `esp-storage` and
 //! `sequential-storage`, with Core 1 flash-cache safety guards.
 
-use core::{marker::PhantomData, ops::Range};
+use core::ops::Range;
+#[cfg(multi_core)]
+use core::marker::PhantomData;
 
 use embassy_embedded_hal::adapter::BlockingAsync;
+use esp_hal::{peripherals::FLASH, system::Cpu};
+#[cfg(multi_core)]
 use esp_hal::{
-    peripherals::{CPU_CTRL, FLASH},
-    system::{Cpu, CpuControl, is_running},
+    peripherals::CPU_CTRL,
+    system::{CpuControl, is_running},
 };
 use esp_storage::{FlashStorage, FlashStorageError};
 use heapless::String;
@@ -35,11 +39,13 @@ fn ensure_pro_cpu() -> Result<()> {
 
 /// RAII guard that parks Core 1 (`AppCpu`) if it is currently running so SPI flash cache
 /// invalidation/disabling during ROM flash operations cannot fault Core 1 XIP execution.
+#[cfg(multi_core)]
 struct Core1FlashGuard {
     parked: bool,
     _not_send: PhantomData<*const ()>,
 }
 
+#[cfg(multi_core)]
 impl Core1FlashGuard {
     fn acquire() -> Result<Self> {
         ensure_pro_cpu()?;
@@ -58,6 +64,7 @@ impl Core1FlashGuard {
     }
 }
 
+#[cfg(multi_core)]
 impl Drop for Core1FlashGuard {
     fn drop(&mut self) {
         if self.parked {
@@ -65,6 +72,18 @@ impl Drop for Core1FlashGuard {
             let mut cpu_ctrl = CpuControl::new(unsafe { CPU_CTRL::steal() });
             cpu_ctrl.unpark_core(Cpu::AppCpu);
         }
+    }
+}
+
+#[cfg(not(multi_core))]
+struct Core1FlashGuard;
+
+#[cfg(not(multi_core))]
+impl Core1FlashGuard {
+    #[inline]
+    fn acquire() -> Result<Self> {
+        ensure_pro_cpu()?;
+        Ok(Self)
     }
 }
 
@@ -198,7 +217,10 @@ impl<'d> CredentialStore<'d> {
         let guarded = {
             // `FlashStorage::new` reads the flash capacity header from SPI flash, so park Core 1.
             let _core1_guard = Core1FlashGuard::acquire()?;
-            FlashStorage::new(flash).multicore_auto_park()
+            let storage = FlashStorage::new(flash);
+            #[cfg(multi_core)]
+            let storage = storage.multicore_auto_park();
+            storage
         };
         Ok(Self {
             map: MapStorage::new(

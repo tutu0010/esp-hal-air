@@ -10,7 +10,7 @@ esp_bootloader_esp_idf::esp_app_desc!();
 async fn main(spawner: Spawner) -> ! {
     esp_println::logger::init_logger_from_env();
 
-    let (radio, _board, _core1) =
+    let (radio, _board) =
         esp_hal_air::init(spawner, RadioConfig::default()).expect("init failed");
 
     let ssid = option_env!("WIFI_SSID").unwrap_or("YOUR_SSID");

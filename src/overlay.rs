@@ -7,15 +7,13 @@
     allow(unused, dead_code)
 )]
 
-#[cfg(feature = "wifi")]
-use core::sync::atomic::AtomicUsize;
 use core::{
     cell::{RefCell, UnsafeCell},
     future::poll_fn,
     marker::{PhantomData, PhantomPinned},
     mem::ManuallyDrop,
     pin::Pin,
-    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     task::{Context, Poll, Waker},
 };
 

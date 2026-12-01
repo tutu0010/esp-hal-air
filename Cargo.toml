@@ -1,21 +1,25 @@
 [package]
-name         = "esp-hal-air"
-version      = "0.1.2"
-edition      = "2024"
-rust-version = "1.93"
-license      = "MIT OR Apache-2.0"
-description  = "Batteries-included, Arduino-simple async Wi-Fi, networking, and BLE library for ESP32 in no_std Rust (built on esp-hal)"
-readme       = "README.md"
-repository   = "https://github.com/tutu0010/esp-hal-air"
+name          = "esp-hal-air"
+version       = "0.2.0"
+edition       = "2024"
+rust-version  = "1.93"
+license       = "MIT OR Apache-2.0"
+description   = "Batteries-included, Arduino-simple async Wi-Fi, networking, and BLE library for ESP32 chips in no_std Rust (built on esp-hal)"
+readme        = "README.md"
+repository    = "https://github.com/tutu0010/esp-hal-air"
 documentation = "https://docs.rs/esp-hal-air"
-keywords     = ["esp32", "no-std", "wifi", "ble", "embassy"]
-categories   = ["embedded", "no-std", "network-programming"]
-exclude      = [".cargo/"]
+keywords      = ["esp32", "esp32s3", "no-std", "wifi", "ble"]
+categories    = ["embedded", "no-std", "network-programming"]
+exclude       = [".cargo/", "examples/"]
+
+[workspace]
+members = [".", "examples"]
 
 [features]
-default = ["esp32", "wifi", "ble", "http", "mqtt", "http-server", "dhcp-server", "allocator", "quarantined-radio-heap"]
+# Downstream users must select one target chip feature (e.g., `features = ["esp32"]` or `features = ["esp32s3"]`).
+default = ["wifi", "ble", "http", "mqtt", "http-server", "dhcp-server", "allocator", "quarantined-radio-heap"]
 
-# Target chips (ESP32 Original first; structured for future chips)
+# Target chips (Phase 1: Dual-Core Xtensa; Phase 2-3 add RISC-V C3/C6/C5/C61)
 esp32 = [
   "esp-hal/esp32",
   "esp-rtos/esp32",
@@ -23,7 +27,18 @@ esp32 = [
   "esp-phy/esp32",
   "esp-alloc/esp32",
   "esp-bootloader-esp-idf/esp32",
+  "esp-metadata-generated/esp32",
   "esp-storage?/esp32",
+]
+esp32s3 = [
+  "esp-hal/esp32s3",
+  "esp-rtos/esp32s3",
+  "esp-radio/esp32s3",
+  "esp-phy/esp32s3",
+  "esp-alloc/esp32s3",
+  "esp-bootloader-esp-idf/esp32s3",
+  "esp-metadata-generated/esp32s3",
+  "esp-storage?/esp32s3",
 ]
 
 # Radio modules
@@ -69,6 +84,9 @@ storage = [
   "dep:embedded-storage-async",
 ]
 
+[build-dependencies]
+esp-metadata-generated = { version = "0.4.0", features = ["build-script"] }
+
 [dependencies]
 esp-hal                = { version = "~1.1.0", features = ["unstable"] }
 esp-rtos               = { version = "0.3.0", features = ["embassy", "esp-alloc", "esp-radio"] }
@@ -76,7 +94,9 @@ esp-bootloader-esp-idf = { version = "0.5.0" }
 esp-alloc              = { version = "0.10.0", default-features = false }
 esp-radio              = { version = "0.18.0", default-features = false, features = ["unstable"] }
 esp-phy                = { version = "0.2.0", default-features = false }
+esp-metadata-generated = { version = "0.4.0" }
 esp-sync               = "0.2.1"
+paste                  = "1.0"
 
 embassy-executor = { version = "0.10.0", features = [] }
 embassy-futures  = "0.1.2"
@@ -137,10 +157,6 @@ edge-dhcp = { version = "0.8.1", optional = true, default-features = false, feat
 edge-nal  = { version = "0.7.0", optional = true }
 picoserve = { version = "0.21.0", optional = true, default-features = false, features = ["embassy", "alloc", "log", "json"] }
 
-[dev-dependencies]
-esp-backtrace = { version = "0.19.0", features = ["esp32", "panic-handler", "println"] }
-esp-println   = { version = "0.17.0", features = ["esp32", "log-04"] }
-
 [profile.dev]
 # The default debug profile is too slow and too big for resource-constrained devices.
 opt-level = "s"
@@ -154,48 +170,3 @@ codegen-units = 1
 debug         = 2
 lto           = "fat"
 opt-level     = "s"
-
-[[example]]
-name              = "basic"
-path              = "examples/basic.rs"
-required-features = ["wifi", "ble", "allocator"]
-
-[[example]]
-name              = "wifi_net"
-path              = "examples/wifi_net.rs"
-required-features = ["wifi", "allocator"]
-
-[[example]]
-name              = "http_client"
-path              = "examples/http_client.rs"
-required-features = ["http", "allocator"]
-
-[[example]]
-name              = "mqtt_client"
-path              = "examples/mqtt_client.rs"
-required-features = ["mqtt", "allocator"]
-
-[[example]]
-name              = "softap_http"
-path              = "examples/softap_http.rs"
-required-features = ["wifi", "dhcp-server", "http-server", "allocator"]
-
-[[example]]
-name              = "provisioning_portal"
-path              = "examples/provisioning_portal.rs"
-required-features = ["wifi", "dhcp-server", "http-server", "storage", "allocator"]
-
-[[example]]
-name              = "ble_to_wifi"
-path              = "examples/ble_to_wifi.rs"
-required-features = ["wifi", "ble", "http", "allocator"]
-
-[[example]]
-name              = "dual_core_sensor"
-path              = "examples/dual_core_sensor.rs"
-required-features = ["wifi", "ble", "http", "allocator"]
-
-[[example]]
-name              = "ble_central"
-path              = "examples/ble_central.rs"
-required-features = ["ble", "allocator"]

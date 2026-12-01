@@ -4,13 +4,15 @@ pub use embassy_executor::Spawner;
 pub use embassy_time::{Duration, Timer};
 pub use static_cell::{ConstStaticCell, StaticCell};
 
+pub use crate::chip::{ChipId, ChipInfo, chip_info};
 pub use crate::error::{Error, Result};
 pub use crate::overlay::RadioMode;
 pub use crate::radio_heap::RadioHeapStats;
 pub use crate::sync;
+#[cfg(multi_core)]
+pub use crate::system::{Core1, Core1Guard, Core1Stack};
 pub use crate::system::{
-    Board, Core1, Core1Guard, Core1Stack, CpuClock, MemoryStats, Radio, RadioConfig, init,
-    init_with_peripherals, memory_stats,
+    Board, CpuClock, MemoryStats, Radio, RadioConfig, init, init_with_peripherals, memory_stats,
 };
 
 #[cfg(feature = "wifi")]

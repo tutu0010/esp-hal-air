@@ -1,0 +1,76 @@
+[package]
+name    = "esp-hal-air-examples"
+version = "0.2.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["esp32"]
+esp32 = [
+  "esp-hal-air/esp32",
+  "esp-hal/esp32",
+  "esp-rtos/esp32",
+  "esp-bootloader-esp-idf/esp32",
+  "esp-backtrace/esp32",
+  "esp-println/esp32",
+]
+esp32s3 = [
+  "esp-hal-air/esp32s3",
+  "esp-hal/esp32s3",
+  "esp-rtos/esp32s3",
+  "esp-bootloader-esp-idf/esp32s3",
+  "esp-backtrace/esp32s3",
+  "esp-println/esp32s3",
+]
+system-radio-heap = ["esp-hal-air/system-radio-heap"]
+
+[dependencies]
+esp-hal-air = { path = "..", features = ["wifi", "ble", "http", "mqtt", "dhcp-server", "http-server", "storage", "allocator", "quarantined-radio-heap"] }
+esp-hal     = { version = "~1.1.0" }
+esp-rtos    = { version = "0.3.0", features = ["embassy", "esp-alloc", "esp-radio"] }
+esp-bootloader-esp-idf = { version = "0.5.0" }
+esp-backtrace          = { version = "0.19.0", features = ["panic-handler", "println"] }
+esp-println            = { version = "0.17.0", features = ["log-04"] }
+embassy-executor       = "0.10.0"
+embassy-futures        = "0.1.2"
+embassy-sync           = "0.8.0"
+embassy-time           = "0.5.0"
+heapless               = "0.9"
+log                    = "0.4"
+picoserve              = { version = "0.21.0", default-features = false, features = ["embassy", "alloc", "log", "json"] }
+
+[[bin]]
+name = "basic"
+path = "basic.rs"
+
+[[bin]]
+name = "wifi_net"
+path = "wifi_net.rs"
+
+[[bin]]
+name = "http_client"
+path = "http_client.rs"
+
+[[bin]]
+name = "mqtt_client"
+path = "mqtt_client.rs"
+
+[[bin]]
+name = "softap_http"
+path = "softap_http.rs"
+
+[[bin]]
+name = "provisioning_portal"
+path = "provisioning_portal.rs"
+
+[[bin]]
+name = "ble_to_wifi"
+path = "ble_to_wifi.rs"
+
+[[bin]]
+name = "dual_core_sensor"
+path = "dual_core_sensor.rs"
+
+[[bin]]
+name = "ble_central"
+path = "ble_central.rs"

@@ -29,11 +29,12 @@ const ALERT_LEVEL_UUID: u16 = 0x2A06;
 async fn main(spawner: Spawner) -> ! {
     esp_println::logger::init_logger_from_env();
 
-    let (mut radio, _board, core1) =
+    let (mut radio, board) =
         esp_hal_air::init(spawner, RadioConfig::default()).expect("init failed");
 
     // 1. Spawn a real-time sensor sampling loop on Core 1 with zero `unsafe` or `static mut`.
-    let core1_guard = core1
+    let core1_guard = board
+        .core1
         .spawn_static(&CORE1_STACK, || {
             let delay = esp_hal::delay::Delay::new();
             let mut seq = 0u32;

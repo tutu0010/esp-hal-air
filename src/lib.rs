@@ -7,6 +7,7 @@
 
 extern crate alloc;
 
+pub mod chip;
 pub mod error;
 pub mod overlay;
 pub mod prelude;
@@ -35,11 +36,13 @@ pub mod ble;
 #[cfg(feature = "storage")]
 pub mod storage;
 
+pub use chip::{ChipId, ChipInfo, chip_info};
 pub use error::{Error, Result};
 pub use overlay::RadioMode;
 pub use radio_heap::RadioHeapStats;
 pub use static_cell::{self, ConstStaticCell, StaticCell};
+#[cfg(multi_core)]
+pub use system::{Core1, Core1Guard, Core1Stack};
 pub use system::{
-    Board, Core1, Core1Guard, Core1Stack, CpuClock, MemoryStats, Radio, RadioConfig, init,
-    init_with_peripherals, memory_stats,
+    Board, CpuClock, MemoryStats, Radio, RadioConfig, init, init_with_peripherals, memory_stats,
 };

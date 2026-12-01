@@ -16,12 +16,13 @@ static CORE1_HEARTBEATS: AtomicU32 = AtomicU32::new(0);
 async fn main(spawner: Spawner) -> ! {
     esp_println::logger::init_logger_from_env();
 
-    let (radio, board, core1) =
+    let (radio, board) =
         esp_hal_air::init(spawner, RadioConfig::default()).expect("init failed");
 
     // Start an active Core 1 XIP workload BEFORE touching flash (`CredentialStore`)
     // to exercise Core 1 flash-cache safety guards across new/load/save/clear.
-    let _core1_guard = core1
+    let _core1_guard = board
+        .core1
         .spawn(
             // SAFETY: Static stack exclusively passed once to `core1.spawn`.
             unsafe { &mut *core::ptr::addr_of_mut!(CORE1_STACK) },

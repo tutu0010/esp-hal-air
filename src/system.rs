@@ -1,33 +1,24 @@
-//! System initialization, 240 MHz clock & dual-zone heap setup, `esp-rtos` startup,
-//! Core 1 management, safe [`Board`] peripheral partitioning, and [`Radio`] lifecycle APIs.
+//! System initialization, clock & dual-zone heap setup, `esp-rtos` startup,
+//! optional Core 1 management, safe [`Board`] peripheral partitioning, and [`Radio`] lifecycle APIs.
 
 use core::{
     marker::PhantomData,
-    mem::ManuallyDrop,
     sync::atomic::{AtomicU8, Ordering},
 };
+#[cfg(multi_core)]
+use core::mem::ManuallyDrop;
 
 use embassy_executor::Spawner;
 use embassy_time::Duration;
-use esp_hal::{
-    peripherals::{
-        ADC1, ADC2, AES, APB_CTRL, BB, DPORT, DAC1, DAC2, DMA_I2S0, DMA_I2S1, DMA_SPI2,
-        DMA_SPI3, EMAC_DMA, EMAC_EXT, EMAC_MAC, FLASH, FLASH_ENCRYPTION, FRC_TIMER, GPIO, GPIO0,
-        GPIO1, GPIO2, GPIO3, GPIO4, GPIO5, GPIO6, GPIO7, GPIO8, GPIO9, GPIO10, GPIO11, GPIO12,
-        GPIO13, GPIO14, GPIO15, GPIO16, GPIO17, GPIO18, GPIO19, GPIO20, GPIO21, GPIO22, GPIO23,
-        GPIO25, GPIO26, GPIO27, GPIO32, GPIO33, GPIO34, GPIO35, GPIO36, GPIO37, GPIO38, GPIO39,
-        GPIO_SD, HINF, I2C0, I2C1, I2S0, I2S1, IO_MUX, LEDC, LPWR, MCPWM0, MCPWM1, NRX, PCNT,
-        PSRAM, Peripherals, RMT, RNG, RSA, RTC_I2C, RTC_IO, SDHOST, SENS, SHA, SLC, SLCHOST,
-        SPI0, SPI1, SPI2, SPI3, SYSTEM, TIMG1, TOUCH, TWAI0, UART0, UART1, UART2, UHCI0, UHCI1,
-    },
-    system::{AppCoreGuard, Cpu, CpuControl, Stack},
-    timer::timg::TimerGroup,
-};
+#[cfg(multi_core)]
+use esp_hal::system::{AppCoreGuard, CpuControl, Stack};
+use esp_hal::{peripherals::Peripherals, system::Cpu, timer::timg::TimerGroup};
 
 use crate::{
     Error, Result,
+    chip::chip_info,
     overlay::{self, RadioMode},
-    radio_heap::{self, MAX_RECLAIMED_BYTES},
+    radio_heap,
 };
 
 const STATE_UNINIT: u8 = 0;
@@ -41,137 +32,128 @@ pub use esp_hal::clock::CpuClock;
 /// Configuration options for [`init`] and [`init_with_peripherals`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RadioConfig {
-    /// Total bytes reserved from the reclaimed internal RAM region (`dram2_seg`, max `98_768`).
+    /// Total bytes reserved from the reclaimed internal RAM region (`dram2_seg`).
     ///
     /// When `quarantined-radio-heap` is enabled, `radio_heap_bytes` is carved from this pool for
     /// Zone B and the remainder is added to Zone A (global user heap).
     pub reclaimed_heap_bytes: usize,
-    /// Size of the primary internal DRAM heap region in `dram_seg` (max `64 * 1024`) for Zone A.
+    /// Size of the primary internal DRAM heap region in `dram_seg` for Zone A.
     pub primary_heap_bytes: usize,
     /// Size of the quarantined Zone B radio heap in bytes (when `quarantined-radio-heap` is enabled).
     pub radio_heap_bytes: usize,
     /// Default grace period for cooperative handle-lease draining during `stop()` / switching.
     pub stop_drain_timeout: Duration,
-    /// CPU clock frequency configured by [`init`] (default: `CpuClock::max()`, i.e. 240 MHz).
+    /// CPU clock frequency configured by [`init`] (default: `CpuClock::max()`).
     pub cpu_clock: CpuClock,
 }
 
 impl Default for RadioConfig {
     fn default() -> Self {
+        let info = chip_info();
         Self {
-            reclaimed_heap_bytes: MAX_RECLAIMED_BYTES,
-            primary_heap_bytes: crate::radio_heap::MAX_PRIMARY_BYTES,
-            radio_heap_bytes: 76 * 1024,
+            reclaimed_heap_bytes: info.max_reclaimed_bytes,
+            primary_heap_bytes: info.default_primary_heap_bytes,
+            radio_heap_bytes: info.default_radio_heap_bytes,
             stop_drain_timeout: Duration::from_millis(250),
             cpu_clock: CpuClock::max(),
         }
     }
 }
 
-/// Safe ESP32 board peripherals returned by [`init`] and [`init_with_peripherals`].
-///
-/// Intentionally excludes `WIFI`, `BT`, `TIMG0`, `SW_INTERRUPT`, and `CPU_CTRL` so user code
-/// cannot alias peripherals owned by `esp-rtos`, the radio supervisor, or [`Core1`].
-#[non_exhaustive]
-pub struct Board {
-    pub gpio0: GPIO0<'static>,
-    pub gpio1: GPIO1<'static>,
-    pub gpio2: GPIO2<'static>,
-    pub gpio3: GPIO3<'static>,
-    pub gpio4: GPIO4<'static>,
-    pub gpio5: GPIO5<'static>,
-    pub gpio6: GPIO6<'static>,
-    pub gpio7: GPIO7<'static>,
-    pub gpio8: GPIO8<'static>,
-    pub gpio9: GPIO9<'static>,
-    pub gpio10: GPIO10<'static>,
-    pub gpio11: GPIO11<'static>,
-    pub gpio12: GPIO12<'static>,
-    pub gpio13: GPIO13<'static>,
-    pub gpio14: GPIO14<'static>,
-    pub gpio15: GPIO15<'static>,
-    pub gpio16: GPIO16<'static>,
-    pub gpio17: GPIO17<'static>,
-    pub gpio18: GPIO18<'static>,
-    pub gpio19: GPIO19<'static>,
-    pub gpio20: GPIO20<'static>,
-    pub gpio21: GPIO21<'static>,
-    pub gpio22: GPIO22<'static>,
-    pub gpio23: GPIO23<'static>,
-    pub gpio25: GPIO25<'static>,
-    pub gpio26: GPIO26<'static>,
-    pub gpio27: GPIO27<'static>,
-    pub gpio32: GPIO32<'static>,
-    pub gpio33: GPIO33<'static>,
-    pub gpio34: GPIO34<'static>,
-    pub gpio35: GPIO35<'static>,
-    pub gpio36: GPIO36<'static>,
-    pub gpio37: GPIO37<'static>,
-    pub gpio38: GPIO38<'static>,
-    pub gpio39: GPIO39<'static>,
+struct SystemOwned {
+    timg0: esp_hal::peripherals::TIMG0<'static>,
+    sw_interrupt: esp_hal::peripherals::SW_INTERRUPT<'static>,
+}
 
-    pub adc1: ADC1<'static>,
-    pub adc2: ADC2<'static>,
-    pub aes: AES<'static>,
-    pub apb_ctrl: APB_CTRL<'static>,
-    pub bb: BB<'static>,
-    pub dac1: DAC1<'static>,
-    pub dac2: DAC2<'static>,
-    pub dma_i2s0: DMA_I2S0<'static>,
-    pub dma_i2s1: DMA_I2S1<'static>,
-    pub dma_spi2: DMA_SPI2<'static>,
-    pub dma_spi3: DMA_SPI3<'static>,
-    pub dport: DPORT<'static>,
-    pub emac_dma: EMAC_DMA<'static>,
-    pub emac_ext: EMAC_EXT<'static>,
-    pub emac_mac: EMAC_MAC<'static>,
-    pub flash: FLASH<'static>,
-    pub flash_encryption: FLASH_ENCRYPTION<'static>,
-    pub frc_timer: FRC_TIMER<'static>,
-    pub gpio: GPIO<'static>,
-    pub gpio_sd: GPIO_SD<'static>,
-    pub hinf: HINF<'static>,
-    pub i2c0: I2C0<'static>,
-    pub i2c1: I2C1<'static>,
-    pub i2s0: I2S0<'static>,
-    pub i2s1: I2S1<'static>,
-    pub io_mux: IO_MUX<'static>,
-    pub ledc: LEDC<'static>,
-    pub lpwr: LPWR<'static>,
-    pub mcpwm0: MCPWM0<'static>,
-    pub mcpwm1: MCPWM1<'static>,
-    pub nrx: NRX<'static>,
-    pub pcnt: PCNT<'static>,
-    pub psram: PSRAM<'static>,
-    pub rmt: RMT<'static>,
-    pub rng: RNG<'static>,
-    pub rsa: RSA<'static>,
-    pub rtc_i2c: RTC_I2C<'static>,
-    pub rtc_io: RTC_IO<'static>,
-    pub sdhost: SDHOST<'static>,
-    pub sens: SENS<'static>,
-    pub sha: SHA<'static>,
-    pub slc: SLC<'static>,
-    pub slchost: SLCHOST<'static>,
-    pub spi0: SPI0<'static>,
-    pub spi1: SPI1<'static>,
-    pub spi2: SPI2<'static>,
-    pub spi3: SPI3<'static>,
-    pub system: SYSTEM<'static>,
-    pub timg1: TIMG1<'static>,
-    pub touch: TOUCH<'static>,
-    pub twai0: TWAI0<'static>,
-    pub uart0: UART0<'static>,
-    pub uart1: UART1<'static>,
-    pub uart2: UART2<'static>,
-    pub uhci0: UHCI0<'static>,
-    pub uhci1: UHCI1<'static>,
+macro_rules! define_board_munch {
+    (@emit [$(($field:ident, $ty:ident))*]) => {
+        /// Safe chip-specific board peripherals returned by [`init`] and [`init_with_peripherals`].
+        ///
+        /// Intentionally excludes `WIFI`, `BT`, `TIMG0`, `SW_INTERRUPT`, and (on multi-core chips)
+        /// `CPU_CTRL` so user code cannot alias peripherals owned by `esp-rtos`, the radio
+        /// supervisor, or `Core1`.
+        #[non_exhaustive]
+        pub struct Board {
+            $(
+                /// Board peripheral handle.
+                pub $field: esp_hal::peripherals::$ty<'static>,
+            )*
+            /// Handle for spawning workloads onto Core 1 (available on dual-core chips).
+            #[cfg(multi_core)]
+            pub core1: Core1,
+        }
+
+        impl Board {
+            fn partition(peripherals: Peripherals) -> (SystemOwned, Self) {
+                #[allow(non_snake_case)]
+                let Peripherals {
+                    WIFI: _,
+                    BT: _,
+                    TIMG0,
+                    SW_INTERRUPT,
+                    #[cfg(multi_core)]
+                    CPU_CTRL,
+                    $( $ty, )*
+                    ..
+                } = peripherals;
+
+                let owned = SystemOwned {
+                    timg0: TIMG0,
+                    sw_interrupt: SW_INTERRUPT,
+                };
+                let board = Self {
+                    $( $field: $ty, )*
+                    #[cfg(multi_core)]
+                    core1: Core1 {
+                        cpu_control: CpuControl::new(CPU_CTRL),
+                    },
+                };
+                (owned, board)
+            }
+        }
+    };
+
+    // Skip system/radio-owned singletons.
+    (@munch [$($acc:tt)*] WIFI, $($rest:tt)*) => {
+        define_board_munch!(@munch [$($acc)*] $($rest)*);
+    };
+    (@munch [$($acc:tt)*] BT, $($rest:tt)*) => {
+        define_board_munch!(@munch [$($acc)*] $($rest)*);
+    };
+    (@munch [$($acc:tt)*] TIMG0, $($rest:tt)*) => {
+        define_board_munch!(@munch [$($acc)*] $($rest)*);
+    };
+    (@munch [$($acc:tt)*] SW_INTERRUPT, $($rest:tt)*) => {
+        define_board_munch!(@munch [$($acc)*] $($rest)*);
+    };
+    (@munch [$($acc:tt)*] CPU_CTRL, $($rest:tt)*) => {
+        define_board_munch!(@munch [$($acc)*] $($rest)*);
+    };
+
+    // Keep all remaining user-usable singletons with lowercase field names.
+    (@munch [$($acc:tt)*] $name:ident, $($rest:tt)*) => {
+        paste::paste! {
+            define_board_munch!(@munch [$($acc)* ([<$name:lower>], $name)] $($rest)*);
+        }
+    };
+
+    (@munch [$($acc:tt)*]) => {
+        define_board_munch!(@emit [$($acc)*]);
+    };
+}
+
+esp_metadata_generated::for_each_peripheral! {
+    (singletons $( ($name:ident $(($unstable:ident))?) ),*) => {
+        define_board_munch!(@munch [] $( $name, )*);
+    };
 }
 
 /// Guard keeping Core 1 (APP CPU) running; dropping it parks Core 1.
+#[cfg(multi_core)]
 #[must_use = "Dropping Core1Guard parks Core 1; call `.detach()` if it should run indefinitely"]
 pub struct Core1Guard(ManuallyDrop<AppCoreGuard<'static>>);
 
+#[cfg(multi_core)]
 impl Core1Guard {
     /// Detach Core 1 so it continues running after the guard is consumed.
     pub fn detach(self) {
@@ -179,6 +161,7 @@ impl Core1Guard {
     }
 }
 
+#[cfg(multi_core)]
 impl Drop for Core1Guard {
     fn drop(&mut self) {
         // SAFETY: `self.0` is dropped exactly once here unless detached via `ManuallyDrop::new(self)`.
@@ -190,13 +173,16 @@ impl Drop for Core1Guard {
 ///
 /// Pair with [`static_cell::StaticCell`] and [`Core1::spawn_static`] (or [`Core1::spawn`])
 /// for safe dual-core startup without `static mut` or `unsafe`.
+#[cfg(multi_core)]
 pub type Core1Stack<const SIZE: usize = 4096> = Stack<SIZE>;
 
-/// Handle owning ESP32 Core 1 (`CPU_CTRL`) for running secondary workloads.
+/// Handle owning Core 1 (`CPU_CTRL`) for running secondary workloads on dual-core chips.
+#[cfg(multi_core)]
 pub struct Core1 {
     cpu_control: CpuControl<'static>,
 }
 
+#[cfg(multi_core)]
 impl Core1 {
     /// Returns `true` if Core 1 (`AppCpu`) is currently running.
     pub fn is_running() -> bool {
@@ -480,17 +466,21 @@ pub fn memory_stats() -> MemoryStats {
         static _stack_end: u8;
     }
 
-    const IRAM_SEG_BYTES: usize = 128 * 1024 - 0x400;
-    let init_end = (&raw const _init_end) as usize;
-    let raw_rwtext_len = (&raw const _rwtext_len) as usize;
-    // On Xtensa GNU ld, `_rwtext_len` inside `.rwtext.wifi` is emitted relative to `.rwtext.wifi`'s
-    // VMA rather than `0`, so subtract `_init_end` when `raw_rwtext_len >= init_end`.
-    let iram_used = if raw_rwtext_len >= init_end {
-        raw_rwtext_len - init_end
+    const IRAM_SEG_BYTES: usize = crate::chip::parse_usize(env!("ESP_HAL_AIR_IRAM_SEG_BYTES"));
+    let (iram_used, iram_free) = if IRAM_SEG_BYTES > 0 {
+        let init_end = (&raw const _init_end) as usize;
+        let raw_rwtext_len = (&raw const _rwtext_len) as usize;
+        // On Xtensa GNU ld, `_rwtext_len` inside `.rwtext.wifi` is emitted relative to `.rwtext.wifi`'s
+        // VMA rather than `0`, so subtract `_init_end` when `raw_rwtext_len >= init_end`.
+        let used = if raw_rwtext_len >= init_end {
+            raw_rwtext_len - init_end
+        } else {
+            raw_rwtext_len
+        };
+        (used, IRAM_SEG_BYTES.saturating_sub(used))
     } else {
-        raw_rwtext_len
+        (0, 0)
     };
-    let iram_free = IRAM_SEG_BYTES.saturating_sub(iram_used);
     let dram_stack_headroom =
         ((&raw const _stack_start) as usize).saturating_sub((&raw const _stack_end) as usize);
 
@@ -525,12 +515,13 @@ pub fn memory_stats() -> MemoryStats {
     }
 }
 
-/// Initialize the ESP32 at `config.cpu_clock` (default 240 MHz), configure Zone A & Zone B heaps,
-/// start `esp-rtos` (Embassy time driver & preemption), spawn the persistent `radio_supervisor`
-/// task, and return `(Radio, Board, Core1)`.
+/// Initialize the target chip at `config.cpu_clock`, configure Zone A & Zone B heaps, start
+/// `esp-rtos` (Embassy time driver & preemption), spawn the persistent `radio_supervisor` task,
+/// and return `(Radio, Board)`.
 ///
+/// On dual-core chips (`esp32`, `esp32s3`), Core 1 management is available via `board.core1`.
 /// Must be called once from your `#[esp_rtos::main]` entrypoint.
-pub fn init(spawner: Spawner, config: RadioConfig) -> Result<(Radio, Board, Core1)> {
+pub fn init(spawner: Spawner, config: RadioConfig) -> Result<(Radio, Board)> {
     init_inner(
         spawner,
         || {
@@ -547,7 +538,7 @@ pub fn init_with_peripherals(
     spawner: Spawner,
     peripherals: Peripherals,
     config: RadioConfig,
-) -> Result<(Radio, Board, Core1)> {
+) -> Result<(Radio, Board)> {
     init_inner(spawner, || peripherals, config)
 }
 
@@ -555,7 +546,7 @@ fn init_inner(
     spawner: Spawner,
     acquire_peripherals: impl FnOnce() -> Peripherals,
     config: RadioConfig,
-) -> Result<(Radio, Board, Core1)> {
+) -> Result<(Radio, Board)> {
     if Cpu::current() != Cpu::ProCpu {
         return Err(Error::InvalidState);
     }
@@ -590,109 +581,10 @@ fn init_inner(
         return Err(err);
     }
 
-    #[allow(non_snake_case)]
-    let Peripherals {
-        WIFI: _,
-        BT: _,
-        TIMG0,
-        SW_INTERRUPT,
-        CPU_CTRL,
-        GPIO0,
-        GPIO1,
-        GPIO2,
-        GPIO3,
-        GPIO4,
-        GPIO5,
-        GPIO6,
-        GPIO7,
-        GPIO8,
-        GPIO9,
-        GPIO10,
-        GPIO11,
-        GPIO12,
-        GPIO13,
-        GPIO14,
-        GPIO15,
-        GPIO16,
-        GPIO17,
-        GPIO18,
-        GPIO19,
-        GPIO20,
-        GPIO21,
-        GPIO22,
-        GPIO23,
-        GPIO25,
-        GPIO26,
-        GPIO27,
-        GPIO32,
-        GPIO33,
-        GPIO34,
-        GPIO35,
-        GPIO36,
-        GPIO37,
-        GPIO38,
-        GPIO39,
-        ADC1,
-        ADC2,
-        AES,
-        APB_CTRL,
-        BB,
-        DAC1,
-        DAC2,
-        DMA_I2S0,
-        DMA_I2S1,
-        DMA_SPI2,
-        DMA_SPI3,
-        DPORT,
-        EMAC_DMA,
-        EMAC_EXT,
-        EMAC_MAC,
-        FLASH,
-        FLASH_ENCRYPTION,
-        FRC_TIMER,
-        GPIO,
-        GPIO_SD,
-        HINF,
-        I2C0,
-        I2C1,
-        I2S0,
-        I2S1,
-        IO_MUX,
-        LEDC,
-        LPWR,
-        MCPWM0,
-        MCPWM1,
-        NRX,
-        PCNT,
-        PSRAM,
-        RMT,
-        RNG,
-        RSA,
-        RTC_I2C,
-        RTC_IO,
-        SDHOST,
-        SENS,
-        SHA,
-        SLC,
-        SLCHOST,
-        SPI0,
-        SPI1,
-        SPI2,
-        SPI3,
-        SYSTEM,
-        TIMG1,
-        TOUCH,
-        TWAI0,
-        UART0,
-        UART1,
-        UART2,
-        UHCI0,
-        UHCI1,
-        ..
-    } = peripherals;
+    let (owned, board) = Board::partition(peripherals);
 
-    let timg0 = TimerGroup::new(TIMG0);
-    let sw_interrupt = esp_hal::interrupt::software::SoftwareInterruptControl::new(SW_INTERRUPT);
+    let timg0 = TimerGroup::new(owned.timg0);
+    let sw_interrupt = esp_hal::interrupt::software::SoftwareInterruptControl::new(owned.sw_interrupt);
     esp_rtos::start(timg0.timer0, sw_interrupt.software_interrupt0);
 
     spawner.spawn(overlay::radio_supervisor().map_err(|_| Error::InitFailed)?);
@@ -700,102 +592,5 @@ fn init_inner(
     INIT_STATE.store(STATE_READY, Ordering::Release);
 
     let radio = Radio::new_token(spawner, config.stop_drain_timeout);
-    let board = Board {
-        gpio0: GPIO0,
-        gpio1: GPIO1,
-        gpio2: GPIO2,
-        gpio3: GPIO3,
-        gpio4: GPIO4,
-        gpio5: GPIO5,
-        gpio6: GPIO6,
-        gpio7: GPIO7,
-        gpio8: GPIO8,
-        gpio9: GPIO9,
-        gpio10: GPIO10,
-        gpio11: GPIO11,
-        gpio12: GPIO12,
-        gpio13: GPIO13,
-        gpio14: GPIO14,
-        gpio15: GPIO15,
-        gpio16: GPIO16,
-        gpio17: GPIO17,
-        gpio18: GPIO18,
-        gpio19: GPIO19,
-        gpio20: GPIO20,
-        gpio21: GPIO21,
-        gpio22: GPIO22,
-        gpio23: GPIO23,
-        gpio25: GPIO25,
-        gpio26: GPIO26,
-        gpio27: GPIO27,
-        gpio32: GPIO32,
-        gpio33: GPIO33,
-        gpio34: GPIO34,
-        gpio35: GPIO35,
-        gpio36: GPIO36,
-        gpio37: GPIO37,
-        gpio38: GPIO38,
-        gpio39: GPIO39,
-        adc1: ADC1,
-        adc2: ADC2,
-        aes: AES,
-        apb_ctrl: APB_CTRL,
-        bb: BB,
-        dac1: DAC1,
-        dac2: DAC2,
-        dma_i2s0: DMA_I2S0,
-        dma_i2s1: DMA_I2S1,
-        dma_spi2: DMA_SPI2,
-        dma_spi3: DMA_SPI3,
-        dport: DPORT,
-        emac_dma: EMAC_DMA,
-        emac_ext: EMAC_EXT,
-        emac_mac: EMAC_MAC,
-        flash: FLASH,
-        flash_encryption: FLASH_ENCRYPTION,
-        frc_timer: FRC_TIMER,
-        gpio: GPIO,
-        gpio_sd: GPIO_SD,
-        hinf: HINF,
-        i2c0: I2C0,
-        i2c1: I2C1,
-        i2s0: I2S0,
-        i2s1: I2S1,
-        io_mux: IO_MUX,
-        ledc: LEDC,
-        lpwr: LPWR,
-        mcpwm0: MCPWM0,
-        mcpwm1: MCPWM1,
-        nrx: NRX,
-        pcnt: PCNT,
-        psram: PSRAM,
-        rmt: RMT,
-        rng: RNG,
-        rsa: RSA,
-        rtc_i2c: RTC_I2C,
-        rtc_io: RTC_IO,
-        sdhost: SDHOST,
-        sens: SENS,
-        sha: SHA,
-        slc: SLC,
-        slchost: SLCHOST,
-        spi0: SPI0,
-        spi1: SPI1,
-        spi2: SPI2,
-        spi3: SPI3,
-        system: SYSTEM,
-        timg1: TIMG1,
-        touch: TOUCH,
-        twai0: TWAI0,
-        uart0: UART0,
-        uart1: UART1,
-        uart2: UART2,
-        uhci0: UHCI0,
-        uhci1: UHCI1,
-    };
-    let core1 = Core1 {
-        cpu_control: CpuControl::new(CPU_CTRL),
-    };
-
-    Ok((radio, board, core1))
+    Ok((radio, board))
 }

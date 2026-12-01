@@ -5,7 +5,7 @@ Arduino-simple async Wi-Fi, networking, and BLE for bare-metal (`#![no_std]`) Ru
 Getting wireless working directly on `esp-hal` means wiring up clocks, `esp-rtos`, dual-zone heaps, `esp-radio`, `embassy-net` runner tasks, DHCP, and `trouble-host` boilerplate before sending a single packet. `esp-hal-air` wraps those pieces into a single `init()` call and an async API that stays out of your way.
 
 ```rust
-let (radio, _board, _core1) = esp_hal_air::init(spawner, RadioConfig::default())?;
+let (radio, board) = esp_hal_air::init(spawner, RadioConfig::default())?;
 
 let mut wifi = radio.start_wifi(WifiConfig::default()).await?;
 wifi.connect("MyNetwork", "password").await?;
@@ -33,24 +33,19 @@ You'll need the Espressif Rust toolchain (`espup`) and `espflash`:
 
 ```bash
 source ~/export-esp.sh
-cargo run --release --example basic
+# ESP32
+cargo run -p esp-hal-air-examples --bin basic --features esp32 --release
+# ESP32-S3
+cargo run -p esp-hal-air-examples --bin basic --no-default-features --features esp32s3 --target xtensa-esp32s3-none-elf --release
 ```
 
-Check out the `examples/` directory for `wifi_net`, `http_client`, `mqtt_client`, `softap_http`, `provisioning_portal`, `ble_to_wifi`, `dual_core_sensor`, and `ble_central`.
+Check out the `examples/` workspace crate for `wifi_net`, `http_client`, `mqtt_client`, `softap_http`, `provisioning_portal`, `ble_to_wifi`, `dual_core_sensor`, and `ble_central`.
 
 > Note: `esp-radio` needs optimization even in debug builds. Add `[profile.dev.package.esp-radio] opt-level = 3` to your `Cargo.toml` if you aren't building with `--release`.
 
-## What's new in v0.1.2
+## Current scope (v0.2.0-dev)
 
-v0.1.2 focuses on making the core runtime leaner and faster to run:
-
-- **Lower overhead & faster switches:** Wi-Fi auto-reconnect now waits on link-down events instead of polling every 2 seconds, handle drain cancellation uses an intrusive waiter list with no 32-task cap, and Zone B resets immediately on clean teardown instead of sleeping first.
-- **Tighter memory & heap hygiene:** HTTP `request_into()` now merges headers on the stack with zero per-request heap churn, `HttpClient` and `HttpServer` pack scratch buffers into contiguous slabs, Zone B enforces 8-byte alignment with in-place `realloc` shrinks and peak/failure stats, and `BleGattClient` caches characteristic properties and uses smaller stack buffers for small reads.
-- **Better tuning & power control:** Added `CpuClock` selection in `RadioConfig`, runtime `WifiSession::set_power_save(...)`, a small TTL DNS cache, ramped STA connect retries, MSS-aligned HTTP RX buffers (`2920 B`), and compile-time `ESP_HAL_AIR_BLE_*` sizing knobs alongside `ESP_HAL_AIR_WIFI_SOCKETS`.
-
-## Current scope (v0.1.2)
-
-- **Target**: ESP32 Original (`xtensa-esp32-none-elf`). Other ESP32 chips (S3, C3, C6, etc.) are planned next.
+- **Targets**: ESP32 (`xtensa-esp32-none-elf`) and ESP32-S3 (`xtensa-esp32s3-none-elf`), with chip auto-detection and capability gating via `esp-metadata-generated`. RISC-V targets (C3, C6, C5, C61) are next.
 - **No TLS in v1**: `https://` and `mqtts://` return `Error::TlsNotSupported`.
 - **MQTT**: Targets MQTT v5.
 

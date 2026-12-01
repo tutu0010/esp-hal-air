@@ -13,7 +13,7 @@ const TARGET_CHAR_UUID: u16 = 0x2A6E;
 async fn main(spawner: Spawner) -> ! {
     esp_println::logger::init_logger_from_env();
 
-    let (radio, _board, _core1) =
+    let (radio, _board) =
         esp_hal_air::init(spawner, RadioConfig::default()).expect("init failed");
 
     let mut ble = radio
